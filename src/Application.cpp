@@ -1,0 +1,445 @@
+#include "Application.h"
+#include <chrono>
+#include <iostream>
+#include <iomanip>
+
+namespace rvc {
+
+namespace {
+
+LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    Application* app = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        app = reinterpret_cast<Application*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+    } else {
+        app = reinterpret_cast<Application*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (app) return app->HandleMessage(hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+LRESULT Application::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (m_ui.HandleWndProc(hwnd, msg, wParam, lParam)) return 1;
+
+    switch (msg) {
+        case WM_SIZE:
+            if (wParam != SIZE_MINIMIZED) {
+                m_windowWidth = LOWORD(lParam);
+                m_windowHeight = HIWORD(lParam);
+                if (m_ctx.GetDevice() && m_windowWidth > 0 && m_windowHeight > 0) {
+                    m_ctx.ResizeSwapChain(m_windowWidth, m_windowHeight);
+                }
+            }
+            return 0;
+        case WM_DESTROY:
+            m_running = false;
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+bool Application::InitEngine(HWND hwnd, uint32_t winW, uint32_t winH, const LaunchOptions& opts) {
+    m_volParams.width = m_volParams.height = m_volParams.depth = opts.initialResolution;
+
+    if (!m_ctx.Initialize(hwnd, winW, winH, opts.enableDebugLayer)) return false;
+
+    if (m_ctx.GetEnvironmentInfo().bc7HwBackend != BC7HardwareBackend::None) {
+        m_codecParams.mode = CompressionMode::M5_VBC3D_DirectOpt;
+    } else {
+        m_codecParams.mode = CompressionMode::M2_BC7_SW;
+        m_uiState.errorBanner = m_ctx.GetEnvironmentInfo().bc7HwReason;
+    }
+
+    m_profiler.Initialize(m_ctx.GetDevice(), m_ctx.GetCommandQueue(), &m_memTracker);
+    m_resources.Initialize(&m_ctx, &m_memTracker);
+    m_generator.Initialize(&m_ctx);
+    m_compression.Initialize(&m_ctx);
+    m_renderer.Initialize(&m_ctx);
+    m_qualityEval.Initialize(&m_ctx);
+
+    ApplyCurrentResourceConfig();
+
+    if (hwnd != nullptr) m_ui.Initialize(hwnd, &m_ctx);
+    return true;
+}
+
+void Application::ShutdownEngine() {
+    m_ctx.WaitForGpu();
+    m_ui.Shutdown();
+    m_qualityEval.Shutdown();
+    m_renderer.Shutdown();
+    m_compression.Shutdown();
+    m_generator.Shutdown();
+    m_resources.Shutdown();
+    m_profiler.Shutdown(&m_memTracker);
+    m_ctx.Shutdown();
+}
+
+void Application::ApplyCurrentResourceConfig() {
+    ResourceConfig cfg{};
+    cfg.width = m_volParams.width;
+    cfg.height = m_volParams.height;
+    cfg.depth = m_volParams.depth;
+    cfg.renderWidth = m_renderParams.renderWidth;
+    cfg.renderHeight = m_renderParams.renderHeight;
+    cfg.mode = m_codecParams.mode;
+    cfg.decodeMethod = m_codecParams.decodeMethod;
+    cfg.m10Packing = m_codecParams.m10Packing;
+    cfg.standaloneBenchmark = false;
+    cfg.enableQualityEval = m_uiState.enableQualityEvaluation;
+    cfg.enableTemporalError = m_uiState.enableTemporalError;
+
+    std::string err;
+    if (!m_resources.ApplyConfig(cfg, err)) {
+        m_uiState.errorBanner = err;
+        const auto& active = m_resources.GetConfig();
+        m_volParams.width = active.width;
+        m_volParams.height = active.height;
+        m_volParams.depth = active.depth;
+        m_codecParams.mode = active.mode;
+        m_codecParams.decodeMethod = active.decodeMethod;
+        m_codecParams.m10Packing = active.m10Packing;
+    } else {
+        m_uiState.errorBanner.clear();
+        m_qualityEval.ResetMetrics();
+        m_renderer.ResetDirectStats();
+        m_compression.GetAdaptiveCodec().ResetStats();
+        for (uint32_t i = 0; i < kFrameCount; ++i) {
+            m_qualitySlotPending[i] = false;
+            m_directStatsSlotPending[i] = false;
+            m_adaptiveStatsSlotPending[i] = false;
+        }
+    }
+}
+
+void Application::RenderOneInteractiveFrame(float dt) {
+    const uint64_t completedFence = m_ctx.GetCompletedFenceValue();
+    m_profiler.CollectCompleted(completedFence);
+    m_memTracker.UpdateDxgiVideoMemoryInfo(m_ctx.GetAdapter());
+
+    for (uint32_t s = 0; s < kFrameCount; ++s) {
+        if (m_slotFences[s] <= completedFence) {
+            if (m_qualitySlotPending[s]) {
+                m_qualityEval.CollectResults(m_resources, s, m_qualitySlotHadImage[s], m_qualitySlotHadTemporal[s]);
+                m_qualitySlotPending[s] = false;
+            }
+            if (m_directStatsSlotPending[s]) {
+                m_renderer.CollectDirectStats(m_resources, s);
+                m_directStatsSlotPending[s] = false;
+            }
+            if (m_adaptiveStatsSlotPending[s]) {
+                m_compression.GetAdaptiveCodec().CollectStats(m_resources, s);
+                m_adaptiveStatsSlotPending[s] = false;
+            }
+        }
+    }
+
+    if (m_volParams.playing) m_volParams.time += dt;
+
+    m_ctx.BeginFrame();
+    auto* cmd = m_ctx.GetCommandList();
+    const uint32_t profSlot = m_profiler.BeginFrame(cmd, m_frameIndex, m_codecParams.mode, m_codecParams.decodeMethod);
+    const uint32_t ringSlot = static_cast<uint32_t>(m_frameIndex % kFrameCount);
+
+    const uint32_t W = m_volParams.width, H = m_volParams.height, D = m_volParams.depth;
+
+    if (m_volParams.playing || m_frameIndex == 0 || m_volParams.recompressWhenPaused) {
+        m_generator.Generate(cmd, m_resources.SourceVolume(), m_volParams, &m_profiler);
+        m_compression.Execute(cmd, m_resources, m_codecParams, ringSlot, &m_profiler);
+    }
+
+    const SampleBinding baselineBinding{ &m_resources.SourceVolume(), nullptr, VolumeSampleKind::Texture3D, 1.0f, 1.0f, 4, 32 };
+    const SampleBinding compressedBinding = m_compression.GetCompressedSampleBinding(m_resources, m_codecParams);
+    const uint32_t optMask = m_codecParams.directOpt.PackBitmask();
+
+    if (m_renderParams.viewMode == ViewMode::VolumeSlice) {
+        m_renderer.RenderSlice(cmd, baselineBinding, m_resources.SourceVolume(), m_resources.SliceBaselineImage(), W, H, D, m_renderParams);
+        m_renderer.RenderSlice(cmd, compressedBinding, m_resources.SourceVolume(), m_resources.SliceCompressedImage(), W, H, D, m_renderParams);
+    } else {
+        m_renderer.RenderRaymarch(cmd, m_resources, baselineBinding, m_resources.BaselineImage(), W, H, D, m_renderParams, m_camera, 0u, ringSlot, &m_profiler, ProfileScope::BaselineRender);
+        m_renderer.RenderRaymarch(cmd, m_resources, compressedBinding, m_resources.CompressedImage(), W, H, D, m_renderParams, m_camera, optMask, ringSlot, &m_profiler, ProfileScope::CompressedRender);
+    }
+
+    bool didImgEval = false;
+    bool didTemporal = false;
+    if (m_uiState.enableQualityEvaluation) {
+        const bool canTemp = m_uiState.enableTemporalError && m_qualityEval.HasTemporalHistory();
+        m_qualityEval.EvaluateVolume(cmd, m_resources, compressedBinding, ringSlot, m_uiState.enableTemporalError, &m_profiler);
+        didTemporal = canTemp && m_resources.PrevDecodedVolume().IsValid();
+
+        if (m_renderParams.viewMode != ViewMode::VolumeSlice) {
+            const bool heatmap = (m_renderParams.viewMode != ViewMode::Difference);
+            m_qualityEval.EvaluateImage(cmd, m_resources, ringSlot, m_renderParams.errorGain, heatmap);
+            didImgEval = true;
+        }
+        if (m_uiState.enableTemporalError) m_qualityEval.SaveTemporalHistory(cmd, m_resources);
+    }
+
+    m_resources.BaselineImage().Transition(cmd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_resources.CompressedImage().Transition(cmd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_resources.DifferenceImage().Transition(cmd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_resources.SliceBaselineImage().Transition(cmd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    m_resources.SliceCompressedImage().Transition(cmd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    ID3D12Resource* backBuffer = m_ctx.GetCurrentBackBuffer();
+    D3D12_RESOURCE_BARRIER toRt{};
+    toRt.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toRt.Transition.pResource = backBuffer;
+    toRt.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    toRt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    toRt.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cmd->ResourceBarrier(1, &toRt);
+
+    auto rtv = m_ctx.GetCurrentBackBufferRtv();
+    const float clearColor[4] = { 0.06f, 0.07f, 0.09f, 1.0f };
+    cmd->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
+    cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+    m_ui.Render(cmd);
+
+    D3D12_RESOURCE_BARRIER toPresent{};
+    toPresent.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toPresent.Transition.pResource = backBuffer;
+    toPresent.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    toPresent.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    toPresent.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cmd->ResourceBarrier(1, &toPresent);
+
+    m_profiler.EndFrame(cmd);
+    const uint64_t signaledFence = m_ctx.EndFrameAndPresent(m_renderParams.vsync);
+
+    m_profiler.MarkSubmitted(profSlot, signaledFence);
+    m_slotFences[ringSlot] = signaledFence;
+    if (m_uiState.enableQualityEvaluation) {
+        m_qualitySlotPending[ringSlot] = true;
+        m_qualitySlotHadImage[ringSlot] = didImgEval;
+        m_qualitySlotHadTemporal[ringSlot] = didTemporal;
+    }
+    if (m_codecParams.directOpt.enableDebugCounters && static_cast<uint32_t>(compressedBinding.kind) >= 3u) {
+        m_directStatsSlotPending[ringSlot] = true;
+    }
+    if (m_codecParams.mode == CompressionMode::M12_AdaptiveVBC3D) {
+        m_adaptiveStatsSlotPending[ringSlot] = true;
+    }
+
+    ++m_frameIndex;
+}
+
+int Application::Run(HINSTANCE hInstance, const LaunchOptions& opts) {
+    if (opts.headlessSmoke || opts.headlessBenchmark) return RunHeadless(opts);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = StaticWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"RealtimeVolumeCompressionWindow";
+    RegisterClassExW(&wc);
+
+    RECT rc{ 0, 0, static_cast<LONG>(m_windowWidth), static_cast<LONG>(m_windowHeight) };
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+
+    m_hwnd = CreateWindowExW(
+        0, wc.lpszClassName, L"Realtime Volume Compression Lab v2.0 (D3D12)",
+        WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+        rc.right - rc.left, rc.bottom - rc.top,
+        nullptr, nullptr, hInstance, this);
+
+    if (!m_hwnd) return 1;
+    if (!InitEngine(m_hwnd, m_windowWidth, m_windowHeight, opts)) return 1;
+
+    ShowWindow(m_hwnd, SW_SHOWDEFAULT);
+    UpdateWindow(m_hwnd);
+    m_running = true;
+
+    auto prevTime = std::chrono::high_resolution_clock::now();
+    float smoothedFps = 60.0f;
+
+    MSG msg{};
+    while (m_running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if (msg.message == WM_QUIT) m_running = false;
+        }
+        if (!m_running) break;
+
+        auto now = std::chrono::high_resolution_clock::now();
+        float dt = std::clamp(std::chrono::duration<float>(now - prevTime).count(), 0.0001f, 0.1f);
+        prevTime = now;
+        smoothedFps = smoothedFps * 0.92f + (1.0f / dt) * 0.08f;
+
+        m_ui.BeginFrame();
+        UIActions actions = m_ui.Draw(
+            m_ctx, m_memTracker, m_profiler, m_resources,
+            m_volParams, m_codecParams, m_renderParams, m_camera,
+            m_qualityEval.GetLatestMetrics(),
+            m_renderer.GetLatestDirectStats(),
+            m_compression.GetAdaptiveCodec().GetLatestStats(),
+            m_samplingResult, m_benchRunner,
+            m_uiState, smoothedFps);
+
+        if (actions.requestResetCamera) m_camera = CameraState{};
+        if (actions.requestResetPeakMemory) m_memTracker.ResetPeak();
+        if (actions.requestStepOneFrame) { m_volParams.time += 1.0f / 60.0f; m_volParams.recompressWhenPaused = true; }
+        if (actions.requestReallocateResources) ApplyCurrentResourceConfig();
+        if (actions.requestResetProfiler) m_profiler.ResetHistory();
+
+        RenderOneInteractiveFrame(dt);
+
+        if (actions.requestRunSamplingBenchmark) {
+            m_samplingResult = m_renderer.RunSamplingBenchmark(m_ctx, m_resources, m_compression, m_codecParams, m_profiler);
+        }
+
+        if (actions.requestRunAutoBenchmark) {
+            BenchmarkConfig bc{};
+            bc.resolutions.clear();
+            if (m_uiState.benchRes64)   bc.resolutions.push_back(64);
+            if (m_uiState.benchRes128)  bc.resolutions.push_back(128);
+            if (m_uiState.benchRes256)  bc.resolutions.push_back(256);
+            if (m_uiState.benchRes512)  bc.resolutions.push_back(512);
+            if (m_uiState.benchRes1024) bc.resolutions.push_back(1024);
+            if (bc.resolutions.empty()) bc.resolutions.push_back(m_volParams.width);
+
+            bc.modes.clear();
+            for (int i = 0; i < static_cast<int>(CompressionMode::Count); ++i) {
+                if (m_uiState.benchModes[i]) bc.modes.push_back(static_cast<CompressionMode>(i));
+            }
+            if (bc.modes.empty()) bc.modes.push_back(m_codecParams.mode);
+
+            bc.patterns.clear();
+            for (int i = 0; i < static_cast<int>(VolumePattern::Count); ++i) {
+                if (m_uiState.benchPatterns[i]) bc.patterns.push_back(static_cast<VolumePattern>(i));
+            }
+            if (bc.patterns.empty()) bc.patterns.push_back(m_volParams.pattern);
+
+            bc.benchmarkBothSwAndDirect = m_uiState.benchBothSwAndDirect;
+            bc.warmupFrames = static_cast<uint32_t>(std::max(m_uiState.benchWarmupFrames, 1));
+            bc.measureFrames = static_cast<uint32_t>(std::max(m_uiState.benchMeasureFrames, 1));
+            bc.runQualityPassSeparately = m_uiState.benchSeparateQuality;
+#ifdef RVC_BENCHMARK_DIR
+            bc.outputDir = RVC_BENCHMARK_DIR;
+#endif
+            m_benchRunner.Run(
+                m_ctx, m_memTracker, m_profiler, m_resources,
+                m_generator, m_compression, m_renderer, m_qualityEval,
+                m_volParams, m_codecParams, m_renderParams, m_camera,
+                bc, m_uiState.statusMessage);
+        }
+    }
+
+    ShutdownEngine();
+    DestroyWindow(m_hwnd);
+    UnregisterClassW(wc.lpszClassName, hInstance);
+    return 0;
+}
+
+int Application::RunHeadless(const LaunchOptions& opts) {
+    if (!InitEngine(nullptr, kDefaultRenderWidth, kDefaultRenderHeight, opts)) {
+        std::cerr << "Failed to initialize headless D3D12 engine.\n";
+        return 1;
+    }
+
+    const auto& env = m_ctx.GetEnvironmentInfo();
+    std::cout << "GPU: " << env.gpuName << " | Driver: " << env.driverVersion << "\n";
+    std::cout << "BC7 HW Backend: " << env.bc7HwReason << "\n";
+
+    int exitCode = 0;
+
+    if (opts.headlessSmoke) {
+        for (uint32_t mi = 0; mi < static_cast<uint32_t>(CompressionMode::Count); ++mi) {
+            CompressionMode m = static_cast<CompressionMode>(mi);
+            if (m == CompressionMode::M1_BC7_HW && env.bc7HwBackend == BC7HardwareBackend::None) continue;
+
+            m_codecParams.mode = m;
+            m_codecParams.decodeMethod = DecodeMethod::Direct;
+            m_codecParams.directOpt.enableDebugCounters = true;
+            ApplyCurrentResourceConfig();
+            m_profiler.ResetHistory();
+
+            for (uint32_t f = 0; f < opts.smokeFrames; ++f) {
+                m_volParams.time = static_cast<float>(f) / 60.0f;
+                auto* cmd = m_ctx.BeginSingleTimeCommands();
+                const uint32_t slot = m_profiler.BeginFrame(cmd, f, m, m_codecParams.decodeMethod);
+                m_generator.Generate(cmd, m_resources.SourceVolume(), m_volParams, &m_profiler);
+                m_compression.Execute(cmd, m_resources, m_codecParams, 0, &m_profiler);
+                SampleBinding baseB{ &m_resources.SourceVolume(), nullptr, VolumeSampleKind::Texture3D, 1.0f, 1.0f, 4, 32 };
+                SampleBinding compB = m_compression.GetCompressedSampleBinding(m_resources, m_codecParams);
+                m_renderer.RenderRaymarch(cmd, m_resources, baseB, m_resources.BaselineImage(), m_volParams.width, m_volParams.height, m_volParams.depth, m_renderParams, m_camera, 0u, 0, &m_profiler, ProfileScope::BaselineRender);
+                m_renderer.RenderRaymarch(cmd, m_resources, compB, m_resources.CompressedImage(), m_volParams.width, m_volParams.height, m_volParams.depth, m_renderParams, m_camera, m_codecParams.directOpt.PackBitmask(), 0, &m_profiler, ProfileScope::CompressedRender);
+                m_qualityEval.EvaluateVolume(cmd, m_resources, compB, 0, false, &m_profiler);
+                m_qualityEval.EvaluateImage(cmd, m_resources, 0, 10.0f, true);
+                m_profiler.EndFrame(cmd);
+                uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+                m_profiler.MarkSubmitted(slot, fv);
+                m_ctx.WaitForFenceValue(fv);
+                m_profiler.CollectCompleted(fv);
+                m_qualityEval.CollectResults(m_resources, 0, true, false);
+                m_renderer.CollectDirectStats(m_resources, 0);
+                if (m == CompressionMode::M12_AdaptiveVBC3D) m_compression.GetAdaptiveCodec().CollectStats(m_resources, 0);
+            }
+
+            const auto& qm = m_qualityEval.GetLatestMetrics();
+            const auto encSt = m_profiler.GetStats(ProfileScope::Encode);
+            const auto renSt = m_profiler.GetStats(ProfileScope::CompressedRender);
+            const auto& ds = m_renderer.GetLatestDirectStats();
+            std::cout << std::fixed << std::setprecision(3)
+                      << "[" << CompressionModeShortName(m) << "] " << m_volParams.width << "^3"
+                      << " | Enc=" << (encSt.hasData ? encSt.avgMs : 0.0) << "ms"
+                      << " | Ren=" << (renSt.hasData ? renSt.avgMs : 0.0) << "ms"
+                      << " | PSNR=" << std::setprecision(2) << qm.psnr
+                      << " | DenPSNR=" << qm.densityPsnr
+                      << " | NE-PSNR=" << qm.nonEmptyPsnr
+                      << " | ImgPSNR=" << qm.imagePsnr;
+            if (ds.valid && static_cast<uint32_t>(m) >= 5) {
+                std::cout << " | Fast=" << std::setprecision(1) << ds.FastPathHitRatePct()
+                          << "% Cache=" << ds.BlockCacheHitRatePct() << "%";
+            }
+            std::cout << "\n";
+        }
+    }
+
+    if (opts.headlessBenchmark) {
+        BenchmarkConfig bc{};
+        bc.resolutions = { opts.initialResolution };
+        bc.patterns = { VolumePattern::AnimatedSmoke };
+        bc.benchmarkBothSwAndDirect = opts.benchBothSwAndDirect;
+        bc.warmupFrames = opts.benchWarmup;
+        bc.measureFrames = opts.benchMeasure;
+#ifdef RVC_BENCHMARK_DIR
+        bc.outputDir = RVC_BENCHMARK_DIR;
+#endif
+        std::string msg;
+        if (!m_benchRunner.Run(
+                m_ctx, m_memTracker, m_profiler, m_resources,
+                m_generator, m_compression, m_renderer, m_qualityEval,
+                m_volParams, m_codecParams, m_renderParams, m_camera,
+                bc, msg)) {
+            std::cerr << "Benchmark failed: " << msg << "\n";
+            exitCode = 1;
+        } else {
+            std::cout << msg << "\n";
+        }
+    }
+
+    const uint64_t dbgErrs = m_ctx.GetDebugErrorCount();
+    if (dbgErrs > 0) {
+        std::cerr << "D3D12 Debug Layer reported " << dbgErrs << " error(s):\n";
+        for (const auto& s : m_ctx.PopDebugMessages()) std::cerr << "  " << s << "\n";
+        exitCode = 1;
+    } else {
+        std::cout << "D3D12 Debug Layer errors: 0\n";
+    }
+
+    ShutdownEngine();
+    return exitCode;
+}
+
+} // namespace rvc

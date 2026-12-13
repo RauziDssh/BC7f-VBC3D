@@ -1,0 +1,18 @@
+# Build directories & artifacts
+build/
+out/
+.vs/
+*.cso
+*.exe
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.suo
+*.user
+
+# Runtime / UI / benchmark outputs
+imgui.ini
+benchmark_results/*.csv
+benchmark_results/*.txt
