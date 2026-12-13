@@ -16,7 +16,8 @@ public:
         ID3D12GraphicsCommandList* cmd,
         GpuResource& sourceVolume,
         const VolumeParams& params,
-        GPUProfiler* profiler = nullptr);
+        GPUProfiler* profiler = nullptr,
+        const TileDispatchInfo* tile = nullptr);
 
 private:
     ComPtr<ID3D12RootSignature> m_rootSig;

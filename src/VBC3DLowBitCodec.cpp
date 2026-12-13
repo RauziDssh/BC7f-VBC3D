@@ -11,8 +11,12 @@ struct LowBitConstants {
     uint32_t blocksZ;
     float    alphaWeight; // unused in decode
     uint32_t indexBits;
+    uint32_t blockOffset[3];
+    uint32_t padTile0;
+    uint32_t fullBlocksDim[3];
+    uint32_t padTile1;
 };
-static_assert(sizeof(LowBitConstants) == 32);
+static_assert(sizeof(LowBitConstants) == 64);
 
 struct LowBitDecodeConstants {
     uint32_t volumeRes[3];
@@ -33,7 +37,7 @@ void VBC3DLowBitCodec::Initialize(DX12Context* ctx) {
     D3D12_ROOT_PARAMETER params[3]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
-    params[0].Constants.Num32BitValues = 8;
+    params[0].Constants.Num32BitValues = 16;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -68,7 +72,8 @@ void VBC3DLowBitCodec::Encode(
     uint32_t width, uint32_t height, uint32_t depth,
     uint32_t indexBits,
     float alphaWeight,
-    GPUProfiler* profiler)
+    GPUProfiler* profiler,
+    const TileDispatchInfo* tile)
 {
     sourceVolume.Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     outputBlocks.Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -82,10 +87,18 @@ void VBC3DLowBitCodec::Encode(
     cb.blocksX = bx; cb.blocksY = by; cb.blocksZ = bz;
     cb.alphaWeight = alphaWeight;
     cb.indexBits = indexBits;
+    if (tile) {
+        cb.blockOffset[0]   = tile->offset[0];
+        cb.blockOffset[1]   = tile->offset[1];
+        cb.blockOffset[2]   = tile->offset[2];
+        cb.fullBlocksDim[0] = tile->fullDim[0];
+        cb.fullBlocksDim[1] = tile->fullDim[1];
+        cb.fullBlocksDim[2] = tile->fullDim[2];
+    }
 
     cmd->SetComputeRootSignature(m_rootSig.Get());
     cmd->SetPipelineState(m_encodePso.Get());
-    cmd->SetComputeRoot32BitConstants(0, 8, &cb, 0);
+    cmd->SetComputeRoot32BitConstants(0, 16, &cb, 0);
     cmd->SetComputeRootDescriptorTable(1, sourceVolume.srv.gpu);
     cmd->SetComputeRootDescriptorTable(2, outputBlocks.uav.gpu);
 

@@ -247,6 +247,12 @@ enum class BC7HardwareBackend : uint32_t {
     Texture2DArray = 2
 };
 
+struct TileDispatchInfo {
+    uint32_t offset[3] = { 0, 0, 0 };   // Voxel offset (Generate/Eval) or Block offset (Encode/Adaptive)
+    uint32_t fullDim[3] = { 0, 0, 0 };  // Full volume res (Generate/Eval) or Full blocks dim (Encode/Adaptive)
+    uint32_t payloadBaseOffset = 0;     // Running byte offset in global payload buffer (M12)
+};
+
 struct VolumeParams {
     uint32_t width = 256;
     uint32_t height = 256;

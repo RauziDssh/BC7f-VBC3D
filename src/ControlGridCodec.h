@@ -23,7 +23,8 @@ public:
         uint32_t blockStrideBytes,
         ControlGridFittingMethod fittingMethod,
         float alphaWeight,
-        GPUProfiler* profiler = nullptr);
+        GPUProfiler* profiler = nullptr,
+        const TileDispatchInfo* tile = nullptr);
 
     void Decode(
         ID3D12GraphicsCommandList* cmd,

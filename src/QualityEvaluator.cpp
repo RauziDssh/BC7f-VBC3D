@@ -32,8 +32,13 @@ struct EvalConstants {
 
     float    uvScale[2];
     float    pad1[2];
+
+    uint32_t tileVoxelOffset[3];
+    uint32_t padTile0;
+    uint32_t fullVolumeRes[3];
+    uint32_t padTile1;
 };
-static_assert(sizeof(EvalConstants) == 64);
+static_assert(sizeof(EvalConstants) == 96);
 
 struct ReduceConstants {
     uint32_t elementCount;
@@ -174,7 +179,8 @@ void QualityEvaluator::EvaluateVolume(
     const SampleBinding& compressedBinding,
     uint32_t frameSlot,
     bool enableTemporal,
-    GPUProfiler* profiler)
+    GPUProfiler* profiler,
+    const TileDispatchInfo* tile)
 {
     if (!resources.ErrorPartialBuffer().IsValid() || !compressedBinding.resource || !compressedBinding.resource->IsValid())
         return;
@@ -200,17 +206,29 @@ void QualityEvaluator::EvaluateVolume(
     const uint32_t totalGroups = gx * gy * gz;
     const uint32_t bs = std::max(compressedBinding.blockSize, 1u);
 
+    const uint32_t fullW = (tile && tile->fullDim[0] > 0) ? tile->fullDim[0] : cfg.width;
+    const uint32_t fullH = (tile && tile->fullDim[1] > 0) ? tile->fullDim[1] : cfg.height;
+    const uint32_t fullD = (tile && tile->fullDim[2] > 0) ? tile->fullDim[2] : cfg.depth;
+
     EvalConstants cb{};
     cb.volumeRes[0] = cfg.width;
     cb.volumeRes[1] = cfg.height;
     cb.volumeRes[2] = cfg.depth;
     cb.enableTemporal = canTemporal ? 1u : 0u;
-    cb.blocksDim[0] = static_cast<uint32_t>(CeilDiv(cfg.width, bs));
-    cb.blocksDim[1] = static_cast<uint32_t>(CeilDiv(cfg.height, bs));
-    cb.blocksDim[2] = static_cast<uint32_t>(CeilDiv(cfg.depth, bs));
+    cb.blocksDim[0] = static_cast<uint32_t>(CeilDiv(fullW, bs));
+    cb.blocksDim[1] = static_cast<uint32_t>(CeilDiv(fullH, bs));
+    cb.blocksDim[2] = static_cast<uint32_t>(CeilDiv(fullD, bs));
     cb.blockStrideBytes = compressedBinding.blockStrideBytes;
     cb.uvScale[0] = compressedBinding.uvScaleX;
     cb.uvScale[1] = compressedBinding.uvScaleY;
+    if (tile) {
+        cb.tileVoxelOffset[0] = tile->offset[0];
+        cb.tileVoxelOffset[1] = tile->offset[1];
+        cb.tileVoxelOffset[2] = tile->offset[2];
+        cb.fullVolumeRes[0]   = tile->fullDim[0];
+        cb.fullVolumeRes[1]   = tile->fullDim[1];
+        cb.fullVolumeRes[2]   = tile->fullDim[2];
+    }
 
     cmd->SetComputeRootSignature(m_evalVolRootSig.Get());
     cmd->SetPipelineState(m_evalVolPso[static_cast<uint32_t>(compressedBinding.kind)].Get());
@@ -405,6 +423,34 @@ void QualityEvaluator::CollectResults(
     } else {
         m_metrics.imageValid = false;
     }
+}
+
+bool QualityEvaluator::ReadRawVolumeAccum(
+    ResourceManager& resources,
+    uint32_t completedSlot,
+    double& outSumSq,
+    double& outSumAlphaSq,
+    double& outNonEmptySumSq,
+    double& outNonEmptyCount,
+    double& outCount) const
+{
+    if (!resources.ErrorReadbackBuffer()) return false;
+    const uint32_t slot = completedSlot % kFrameCount;
+    const ErrorAccumCPU* mapped = nullptr;
+    D3D12_RANGE rr{ 0, sizeof(ErrorAccumCPU) * kFrameCount };
+    if (FAILED(resources.ErrorReadbackBuffer()->Map(0, &rr, reinterpret_cast<void**>(const_cast<ErrorAccumCPU**>(&mapped))))) {
+        return false;
+    }
+    const ErrorAccumCPU a = mapped[slot];
+    D3D12_RANGE wr{ 0, 0 };
+    resources.ErrorReadbackBuffer()->Unmap(0, &wr);
+
+    outSumSq = static_cast<double>(a.sumSq);
+    outSumAlphaSq = static_cast<double>(a.sumAlphaSq);
+    outNonEmptySumSq = static_cast<double>(a.nonEmptySumSq);
+    outNonEmptyCount = static_cast<double>(a.nonEmptyCount);
+    outCount = static_cast<double>(a.count);
+    return a.count > 0.0f;
 }
 
 } // namespace rvc

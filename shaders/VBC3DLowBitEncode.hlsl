@@ -17,6 +17,10 @@ cbuffer LowBitEncodeParams : register(b0)
     uint  BlocksZ;
     float AlphaWeight;
     uint  IndexBits; // 2 (M6) or 1 (M7)
+    uint3 BlockOffset;
+    uint  PadTile0;
+    uint3 FullBlocksDim;
+    uint  PadTile1;
 };
 
 float Eval2BitCandidate(
@@ -136,7 +140,9 @@ void EncodeLowBitVBC3DCS(uint3 id : SV_DispatchThreadID)
     }
     mean *= (1.0 / 64.0);
 
-    uint blockIdx = (id.z * BlocksY + id.y) * BlocksX + id.x;
+    uint3 fullB = (FullBlocksDim.x > 0u) ? FullBlocksDim : uint3(BlocksX, BlocksY, BlocksZ);
+    uint3 gBlock = id + BlockOffset;
+    uint blockIdx = (gBlock.z * fullB.y + gBlock.y) * fullB.x + gBlock.x;
 
     // Constant block fast path
     float4 span = maxV - minV;

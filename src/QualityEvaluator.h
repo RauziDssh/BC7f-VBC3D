@@ -21,7 +21,8 @@ public:
         const SampleBinding& compressedBinding,
         uint32_t frameSlot,
         bool enableTemporal,
-        GPUProfiler* profiler = nullptr);
+        GPUProfiler* profiler = nullptr,
+        const TileDispatchInfo* tile = nullptr);
 
     void EvaluateImage(
         ID3D12GraphicsCommandList* cmd,
@@ -39,6 +40,15 @@ public:
         uint32_t completedSlot,
         bool evaluateImageValid,
         bool temporalValid);
+
+    bool ReadRawVolumeAccum(
+        ResourceManager& resources,
+        uint32_t completedSlot,
+        double& outSumSq,
+        double& outSumAlphaSq,
+        double& outNonEmptySumSq,
+        double& outNonEmptyCount,
+        double& outCount) const;
 
     const QualityMetrics& GetLatestMetrics() const { return m_metrics; }
     void ResetMetrics() { m_metrics = QualityMetrics{}; m_hasTemporalHistory = false; }

@@ -16,8 +16,12 @@ struct GenerateConstants {
     uint32_t emptyConstant;
     float    pad0;
     float    constantValue[4];
+    uint32_t tileVoxelOffset[3];
+    uint32_t padTile0;
+    uint32_t fullVolumeRes[3];
+    uint32_t padTile1;
 };
-static_assert(sizeof(GenerateConstants) == 64, "GenerateConstants must be 64 bytes");
+static_assert(sizeof(GenerateConstants) == 96, "GenerateConstants must be 96 bytes");
 
 } // namespace
 
@@ -55,7 +59,8 @@ void VolumeGenerator::Generate(
     ID3D12GraphicsCommandList* cmd,
     GpuResource& sourceVolume,
     const VolumeParams& params,
-    GPUProfiler* profiler)
+    GPUProfiler* profiler,
+    const TileDispatchInfo* tile)
 {
     sourceVolume.Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -72,6 +77,14 @@ void VolumeGenerator::Generate(
     cb.seed = params.seed;
     cb.emptyConstant = params.emptyConstant ? 1u : 0u;
     for (int i = 0; i < 4; ++i) cb.constantValue[i] = params.constantValue[i];
+    if (tile) {
+        cb.tileVoxelOffset[0] = tile->offset[0];
+        cb.tileVoxelOffset[1] = tile->offset[1];
+        cb.tileVoxelOffset[2] = tile->offset[2];
+        cb.fullVolumeRes[0]   = tile->fullDim[0];
+        cb.fullVolumeRes[1]   = tile->fullDim[1];
+        cb.fullVolumeRes[2]   = tile->fullDim[2];
+    }
 
     cmd->SetComputeRootSignature(m_rootSig.Get());
     cmd->SetPipelineState(m_pso.Get());

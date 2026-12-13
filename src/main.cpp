@@ -28,6 +28,8 @@ int main(int argc, char** argv) {
             opts.adaptiveRmseOverride = static_cast<float>(std::atof(argv[++i]));
         } else if (std::strcmp(argv[i], "--capture-showcase") == 0 && i + 1 < argc) {
             opts.captureShowcaseDir = argv[++i];
+        } else if (std::strcmp(argv[i], "--benchmark-2048") == 0) {
+            opts.benchmark2048 = true;
         }
     }
 

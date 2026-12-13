@@ -39,6 +39,12 @@ cbuffer AdaptiveParams : register(b0)
     float AlphaWeight;
     uint  LossyEmpty;            // 0 = exact zero match only (Spec 8.3), 1 = density threshold
     float EmptyDensityThreshold;
+
+    uint3 BlockOffset;
+    uint  PayloadBaseOffset;
+
+    uint3 FullBlocksDim;
+    uint  PadTile1;
 };
 
 // Shared scratch for 8^3 block classification & packing
@@ -543,7 +549,15 @@ void AdaptiveScanGroupsCS(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID
 
     if (id.x < TotalBlocks)
     {
-        OutMetadata[id.x] = uint2(gs_scan[gi], InBlockModes[id.x]);
+        uint dstIdx = id.x;
+        if (FullBlocksDim.x > 0u)
+        {
+            uint lx = id.x % BlocksX;
+            uint ly = (id.x / BlocksX) % BlocksY;
+            uint lz = id.x / (BlocksX * BlocksY);
+            dstIdx = ((lz + BlockOffset.z) * FullBlocksDim.y + (ly + BlockOffset.y)) * FullBlocksDim.x + (lx + BlockOffset.x);
+        }
+        OutMetadata[dstIdx] = uint2(gs_scan[gi], InBlockModes[id.x]);
     }
 }
 
@@ -572,9 +586,17 @@ void AdaptiveAddGroupOffsetsCS(uint3 id : SV_DispatchThreadID, uint3 gid : SV_Gr
 {
     if (id.x < TotalBlocks)
     {
-        uint2 m = OutMetadata[id.x];
-        m.x += InGroupSums[gid.x];
-        OutMetadata[id.x] = m;
+        uint dstIdx = id.x;
+        if (FullBlocksDim.x > 0u)
+        {
+            uint lx = id.x % BlocksX;
+            uint ly = (id.x / BlocksX) % BlocksY;
+            uint lz = id.x / (BlocksX * BlocksY);
+            dstIdx = ((lz + BlockOffset.z) * FullBlocksDim.y + (ly + BlockOffset.y)) * FullBlocksDim.x + (lx + BlockOffset.x);
+        }
+        uint2 m = OutMetadata[dstIdx];
+        m.x += InGroupSums[gid.x] + PayloadBaseOffset;
+        OutMetadata[dstIdx] = m;
     }
 }
 
@@ -587,7 +609,9 @@ void AdaptivePackCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint 
     if (gid.x >= BlocksX || gid.y >= BlocksY || gid.z >= BlocksZ)
         return;
 
-    const uint blockIdx = (gid.z * BlocksY + gid.y) * BlocksX + gid.x;
+    uint3 fullB = (FullBlocksDim.x > 0u) ? FullBlocksDim : uint3(BlocksX, BlocksY, BlocksZ);
+    uint3 gBlock = gid + BlockOffset;
+    const uint blockIdx = (gBlock.z * fullB.y + gBlock.y) * fullB.x + gBlock.x;
     const uint2 meta = InMetadata[blockIdx];
     const uint byteOff = meta.x;
     const uint mode = meta.y;

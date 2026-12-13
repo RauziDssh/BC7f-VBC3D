@@ -20,7 +20,8 @@ public:
         uint32_t width, uint32_t height, uint32_t depth,
         uint32_t indexBits, // 2 or 1
         float alphaWeight,
-        GPUProfiler* profiler = nullptr);
+        GPUProfiler* profiler = nullptr,
+        const TileDispatchInfo* tile = nullptr);
 
     void Decode(
         ID3D12GraphicsCommandList* cmd,

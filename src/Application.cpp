@@ -234,7 +234,7 @@ void Application::RenderOneInteractiveFrame(float dt) {
 }
 
 int Application::Run(HINSTANCE hInstance, const LaunchOptions& opts) {
-    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty()) return RunHeadless(opts);
+    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty() || opts.benchmark2048) return RunHeadless(opts);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -545,6 +545,305 @@ int Application::RunHeadless(const LaunchOptions& opts) {
                       << " | PSNR=" << std::setprecision(2) << qm.psnr << "dB"
                       << " | ImgPSNR=" << qm.imagePsnr << "dB\n";
         }
+    }
+
+    if (opts.benchmark2048) {
+        constexpr uint32_t kFullDim = 2048u;
+        constexpr uint32_t kTileDim = 256u;
+        constexpr uint32_t kTilesPerAxis = kFullDim / kTileDim; // 8 -> 512 tiles
+        constexpr uint64_t kOrigBytes = static_cast<uint64_t>(kFullDim) * kFullDim * kFullDim * 4ULL; // 32.0 GiB
+
+        auto createStandaloneBuf = [&](GpuResource& out, uint64_t byteSize, uint32_t structStride) -> bool {
+            const uint64_t alignedSize = std::max<uint64_t>(AlignUp(byteSize, 16ULL), 16ULL);
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = alignedSize;
+            desc.Height = 1; desc.DepthOrArraySize = 1; desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_UNKNOWN;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+            ComPtr<ID3D12Resource> res;
+            HRESULT hr = m_ctx.GetDevice()->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&res));
+            if (FAILED(hr)) return false;
+
+            out.resource = res;
+            out.desc = desc;
+            out.state = D3D12_RESOURCE_STATE_COMMON;
+            out.srv = m_ctx.AllocateSrvUav();
+            out.uav = m_ctx.AllocateSrvUav();
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+            uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            if (structStride == 0) {
+                srvDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                srvDesc.Buffer.NumElements = static_cast<UINT>(alignedSize / 4ULL);
+                srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                uavDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                uavDesc.Buffer.NumElements = static_cast<UINT>(alignedSize / 4ULL);
+                uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            } else {
+                srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+                srvDesc.Buffer.NumElements = static_cast<UINT>(alignedSize / structStride);
+                srvDesc.Buffer.StructureByteStride = structStride;
+                uavDesc.Format = DXGI_FORMAT_UNKNOWN;
+                uavDesc.Buffer.NumElements = static_cast<UINT>(alignedSize / structStride);
+                uavDesc.Buffer.StructureByteStride = structStride;
+            }
+            m_ctx.GetDevice()->CreateShaderResourceView(res.Get(), &srvDesc, out.srv.cpu);
+            m_ctx.GetDevice()->CreateUnorderedAccessView(res.Get(), nullptr, &uavDesc, out.uav.cpu);
+            return true;
+        };
+
+        struct Mode2048Spec {
+            CompressionMode mode;
+            const char* name;
+            VolumeSampleKind sampleKind;
+            uint32_t blockSize;
+            uint32_t gridSize;
+            uint32_t strideBytes;
+        };
+        const Mode2048Spec specs[] = {
+            { CompressionMode::M6_VBC3D_2Bit,       "M6_VBC3D_2Bit",   VolumeSampleKind::VBC3D2BitDirect, 4, 0, 24 },
+            { CompressionMode::M7_VBC3D_1Bit,       "M7_VBC3D_1Bit",   VolumeSampleKind::VBC3D1BitDirect, 4, 0, 16 },
+            { CompressionMode::M8_ControlGrid_4_2,  "M8_CG_4_2",       VolumeSampleKind::CG_4_2_Direct,   4, 2, 16 },
+            { CompressionMode::M9_ControlGrid_8_4,  "M9_CG_8_4",       VolumeSampleKind::CG_8_4_Direct,   8, 4, 72 },
+            { CompressionMode::M10_ControlGrid_8_3, "M10_CG_8_3_35B",  VolumeSampleKind::CG_8_3_Direct,   8, 3, 35 },
+            { CompressionMode::M11_ControlGrid_8_2, "M11_CG_8_2",      VolumeSampleKind::CG_8_2_Direct,   8, 2, 16 },
+            { CompressionMode::M12_AdaptiveVBC3D,   "M12_Adaptive",    VolumeSampleKind::AdaptiveDirect,  8, 0,  0 },
+        };
+
+        std::string outDir = "benchmark_results";
+#ifdef RVC_BENCHMARK_DIR
+        outDir = RVC_BENCHMARK_DIR;
+#endif
+        std::filesystem::create_directories(outDir);
+        const std::string csvPath = outDir + "/benchmark_2048_streaming.csv";
+        std::ofstream csv(csvPath);
+        csv << "Resolution,Pattern,Mode,DecodeMethod,OriginalBytes,CompressedBytes,MetadataBytes,TotalCompressedBytes,"
+            << "EffectiveRatio,BitsPerVoxel,TotalGen_ms,TotalEncode_ms,EncodeThroughput_GBs,"
+            << "Render512Steps_ms,Render2048Nyquist_ms,PSNR,DensityPSNR,NonEmptyPSNR\n";
+
+        std::cout << "\n=== 2048^3 (32.0 GiB Raw / 8.59B Voxels) Streaming GPU Benchmark ===\n";
+        std::cout << "Tile size: 256^3 (64 MiB working Texture3D) x 512 tiles | Direct Decode Raymarch @ 1280x720\n\n";
+
+        m_volParams.width = kTileDim; m_volParams.height = kTileDim; m_volParams.depth = kTileDim;
+        m_volParams.pattern = VolumePattern::AnimatedSmoke;
+        m_volParams.time = 0.0f;
+        m_codecParams.cgFitting = ControlGridFittingMethod::LeastSquaresQuantRefine;
+        m_codecParams.m10Packing = M10PackingMode::Tight35Byte;
+        m_codecParams.adaptiveErrorThresholdRmse = (opts.adaptiveRmseOverride > 0.0f) ? opts.adaptiveRmseOverride : 0.008f;
+
+        for (const auto& sp : specs) {
+            m_codecParams.mode = sp.mode;
+            m_codecParams.decodeMethod = DecodeMethod::Direct;
+            ApplyCurrentResourceConfig(); // Allocates 256^3 tile working buffers + eval + render target
+            m_profiler.ResetHistory();
+
+            const uint32_t fullBlocks = kFullDim / sp.blockSize;
+            const uint32_t tileBlocks = kTileDim / sp.blockSize;
+            const uint64_t totalBlocks64 = static_cast<uint64_t>(fullBlocks) * fullBlocks * fullBlocks;
+
+            GpuResource globalMain{};
+            GpuResource globalMeta{};
+            uint64_t logicalPayloadBytes = 0;
+            uint64_t metadataBytes = 0;
+            bool allocOk = false;
+
+            if (sp.mode == CompressionMode::M12_AdaptiveVBC3D) {
+                metadataBytes = totalBlocks64 * 8ULL; // 128 MiB
+                const uint64_t payloadCap = 1536ULL * 1024ULL * 1024ULL; // 1.5 GiB compacted payload capacity
+                allocOk = createStandaloneBuf(globalMeta, metadataBytes, 8) &&
+                          createStandaloneBuf(globalMain, payloadCap, 0);
+            } else {
+                logicalPayloadBytes = totalBlocks64 * sp.strideBytes;
+                allocOk = createStandaloneBuf(globalMain, logicalPayloadBytes + 16ULL, 0);
+            }
+
+            if (!allocOk) {
+                std::cout << "[" << sp.name << "] SKIPPED (GPU allocation failed)\n";
+                continue;
+            }
+
+            SampleBinding globalBinding{};
+            globalBinding.resource = &globalMain;
+            globalBinding.secondaryMetadata = (sp.mode == CompressionMode::M12_AdaptiveVBC3D) ? &globalMeta : nullptr;
+            globalBinding.kind = sp.sampleKind;
+            globalBinding.blockSize = sp.blockSize;
+            globalBinding.blockStrideBytes = sp.strideBytes;
+
+            double sumGenMs = 0.0;
+            double sumEncMs = 0.0;
+            double accSumSq = 0.0, accSumAlphaSq = 0.0, accNeSumSq = 0.0, accNeCount = 0.0, accCount = 0.0;
+            uint32_t runningPayloadOffset = 0;
+            uint64_t m12ActualPayload = 0;
+            uint64_t m12LogicalPayload = 0;
+            bool payloadOverflow = false;
+
+            // Stream all 512 tiles of 256^3 covering 2048^3
+            for (uint32_t tz = 0; tz < kTilesPerAxis && !payloadOverflow; ++tz) {
+                for (uint32_t ty = 0; ty < kTilesPerAxis && !payloadOverflow; ++ty) {
+                    for (uint32_t tx = 0; tx < kTilesPerAxis && !payloadOverflow; ++tx) {
+                        TileDispatchInfo voxelTile{};
+                        voxelTile.offset[0] = tx * kTileDim;
+                        voxelTile.offset[1] = ty * kTileDim;
+                        voxelTile.offset[2] = tz * kTileDim;
+                        voxelTile.fullDim[0] = kFullDim;
+                        voxelTile.fullDim[1] = kFullDim;
+                        voxelTile.fullDim[2] = kFullDim;
+
+                        TileDispatchInfo blockTile{};
+                        blockTile.offset[0] = tx * tileBlocks;
+                        blockTile.offset[1] = ty * tileBlocks;
+                        blockTile.offset[2] = tz * tileBlocks;
+                        blockTile.fullDim[0] = fullBlocks;
+                        blockTile.fullDim[1] = fullBlocks;
+                        blockTile.fullDim[2] = fullBlocks;
+                        blockTile.payloadBaseOffset = runningPayloadOffset;
+
+                        auto* cmd = m_ctx.BeginSingleTimeCommands();
+                        const uint32_t slot = m_profiler.BeginFrame(cmd, 0, sp.mode, DecodeMethod::Direct);
+
+                        m_generator.Generate(cmd, m_resources.SourceVolume(), m_volParams, &m_profiler, &voxelTile);
+
+                        if (sp.mode == CompressionMode::M6_VBC3D_2Bit || sp.mode == CompressionMode::M7_VBC3D_1Bit) {
+                            const uint32_t bits = (sp.mode == CompressionMode::M6_VBC3D_2Bit) ? 2u : 1u;
+                            m_compression.GetLowBitCodec().Encode(
+                                cmd, m_resources.SourceVolume(), globalMain,
+                                kTileDim, kTileDim, kTileDim, bits, m_codecParams.vbc3dAlphaWeight,
+                                &m_profiler, &blockTile);
+                        } else if (sp.mode == CompressionMode::M12_AdaptiveVBC3D) {
+                            m_compression.GetAdaptiveCodec().EncodeTile(
+                                cmd, m_resources, globalMeta, globalMain,
+                                m_codecParams, 0, blockTile, &m_profiler);
+                        } else {
+                            m_compression.GetControlGridCodec().Encode(
+                                cmd, m_resources.SourceVolume(), globalMain,
+                                kTileDim, kTileDim, kTileDim,
+                                sp.blockSize, sp.gridSize, sp.strideBytes,
+                                m_codecParams.cgFitting, m_codecParams.vbc3dAlphaWeight,
+                                &m_profiler, &blockTile);
+                        }
+
+                        // Exact voxel-level error evaluation on this 256^3 tile against the full 2048^3 compressed buffer
+                        m_qualityEval.EvaluateVolume(cmd, m_resources, globalBinding, 0, false, nullptr, &voxelTile);
+
+                        m_profiler.EndFrame(cmd);
+                        const uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+                        m_profiler.MarkSubmitted(slot, fv);
+                        m_ctx.WaitForFenceValue(fv);
+                        m_profiler.CollectCompleted(fv);
+
+                        const auto& lastRec = m_profiler.GetLatestFrame();
+                        if (auto v = lastRec.scopeMs[static_cast<size_t>(ProfileScope::VolumeGeneration)]; v.has_value()) {
+                            sumGenMs += *v;
+                        }
+                        if (auto v = lastRec.scopeMs[static_cast<size_t>(ProfileScope::Encode)]; v.has_value()) {
+                            sumEncMs += *v;
+                        }
+
+                        double sSq = 0, sASq = 0, neSq = 0, neCnt = 0, cnt = 0;
+                        if (m_qualityEval.ReadRawVolumeAccum(m_resources, 0, sSq, sASq, neSq, neCnt, cnt)) {
+                            accSumSq += sSq;
+                            accSumAlphaSq += sASq;
+                            accNeSumSq += neSq;
+                            accNeCount += neCnt;
+                            accCount += cnt;
+                        }
+
+                        if (sp.mode == CompressionMode::M12_AdaptiveVBC3D) {
+                            m_compression.GetAdaptiveCodec().CollectStats(m_resources, 0);
+                            const auto& st = m_compression.GetAdaptiveCodec().GetLatestStats();
+                            m12ActualPayload += st.actualPayloadBytes;
+                            m12LogicalPayload += st.logicalPayloadBytes;
+                            const uint64_t nextOff = static_cast<uint64_t>(runningPayloadOffset) + AlignUp(st.actualPayloadBytes, 4ULL);
+                            if (nextOff > globalMain.desc.Width - (32ULL * 1024ULL * 1024ULL)) {
+                                payloadOverflow = true;
+                            } else {
+                                runningPayloadOffset = static_cast<uint32_t>(nextOff);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (payloadOverflow) {
+                std::cout << "[" << sp.name << "] Payload exceeded 1.5 GiB cap.\n";
+                globalMain.resource.Reset();
+                globalMeta.resource.Reset();
+                continue;
+            }
+
+            // Benchmark Direct GPU Raymarching on the full 2048^3 compressed volume!
+            auto benchDirectRender = [&](uint32_t maxSteps, float stepScale, uint32_t warmup, uint32_t measure) -> double {
+                RenderParams rp = m_renderParams;
+                rp.maxSteps = maxSteps;
+                rp.stepLengthScale = stepScale;
+                m_profiler.ResetHistory();
+                for (uint32_t it = 0; it < warmup + measure; ++it) {
+                    auto* cmd = m_ctx.BeginSingleTimeCommands();
+                    const uint32_t slot = m_profiler.BeginFrame(cmd, it, sp.mode, DecodeMethod::Direct);
+                    m_renderer.RenderRaymarch(
+                        cmd, m_resources, globalBinding, m_resources.CompressedImage(),
+                        kFullDim, kFullDim, kFullDim, rp, m_camera, 0u, 0,
+                        &m_profiler, ProfileScope::CompressedRender);
+                    m_profiler.EndFrame(cmd);
+                    const uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+                    m_profiler.MarkSubmitted(slot, fv);
+                    m_ctx.WaitForFenceValue(fv);
+                    m_profiler.CollectCompleted(fv);
+                    if (it + 1 == warmup) m_profiler.ResetHistory();
+                }
+                const auto st = m_profiler.GetStats(ProfileScope::CompressedRender);
+                return st.hasData ? st.avgMs : 0.0;
+            };
+
+            const double ren512Ms = benchDirectRender(512, 4.0f, 10, 30);
+            const double ren2048Ms = benchDirectRender(4096, 1.0f, 5, 15);
+
+            const uint64_t finalPayloadBytes = (sp.mode == CompressionMode::M12_AdaptiveVBC3D) ? m12ActualPayload : logicalPayloadBytes;
+            const uint64_t totalCompBytes = finalPayloadBytes + metadataBytes;
+            const double effRatio = static_cast<double>(kOrigBytes) / static_cast<double>(totalCompBytes);
+            const double bpp = static_cast<double>(totalCompBytes) * 8.0 / static_cast<double>(static_cast<uint64_t>(kFullDim) * kFullDim * kFullDim);
+            const double gbPerSec = (static_cast<double>(kOrigBytes) / 1e9) / (sumEncMs / 1000.0);
+
+            const double mse = (accCount > 0.0) ? (accSumSq / accCount) : 0.0;
+            const double aMse = (accCount > 0.0) ? (accSumAlphaSq / accCount) : 0.0;
+            const double neMse = (accNeCount > 0.0) ? (accNeSumSq / accNeCount) : 0.0;
+            const double psnr = (mse > 0.0) ? (10.0 * std::log10(1.0 / mse)) : 999.0;
+            const double denPsnr = (aMse > 0.0) ? (10.0 * std::log10(1.0 / aMse)) : 999.0;
+            const double nePsnr = (neMse > 0.0) ? (10.0 * std::log10(1.0 / neMse)) : 999.0;
+
+            std::cout << std::left << std::setw(18) << sp.name
+                      << std::right << std::fixed
+                      << " | Ratio=" << std::setprecision(2) << std::setw(6) << effRatio << ":1"
+                      << " (" << std::setprecision(1) << std::setw(7) << (static_cast<double>(totalCompBytes) / (1024.0 * 1024.0)) << " MiB)"
+                      << " | Enc=" << std::setprecision(1) << std::setw(6) << sumEncMs << "ms (" << std::setprecision(1) << gbPerSec << " GB/s)"
+                      << " | Ren512=" << std::setprecision(2) << std::setw(5) << ren512Ms << "ms"
+                      << " | Ren2048=" << std::setprecision(2) << std::setw(5) << ren2048Ms << "ms"
+                      << " | PSNR=" << std::setprecision(2) << psnr << "dB"
+                      << " (Den=" << denPsnr << "dB)\n";
+
+            csv << "2048x2048x2048,Animated Smoke," << sp.name << ",Direct,"
+                << kOrigBytes << "," << finalPayloadBytes << "," << metadataBytes << "," << totalCompBytes << ","
+                << std::fixed << std::setprecision(4) << effRatio << "," << bpp << ","
+                << sumGenMs << "," << sumEncMs << "," << gbPerSec << ","
+                << ren512Ms << "," << ren2048Ms << ","
+                << psnr << "," << denPsnr << "," << nePsnr << "\n";
+            csv.flush();
+
+            m_ctx.WaitForGpu();
+            globalMain.resource.Reset();
+            globalMeta.resource.Reset();
+        }
+        std::cout << "\nSaved 2048^3 CSV: " << csvPath << "\n";
     }
 
     if (opts.headlessBenchmark) {

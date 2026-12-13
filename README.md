@@ -127,7 +127,23 @@ Evaluated on the exact same `256³ Animated Smoke` (33.18% active voxels) and `2
 
 \*`NanoVDB Rgba8` only stores voxels where `alpha > 0`, making visible smoke lossless (`NonEmpty PSNR = Inf`, `Render Image PSNR = 100.14 dB`), while zeroing RGB in invisible (`alpha == 0`) space. Desktop NVIDIA GPUs and D3D12 do not support hardware ASTC decoding.
 
-### 3. Visual Benchmark Charts
+### 3. Extreme-Scale `2048³` Streaming Benchmark (`32.0 GiB` Raw on a `16 GiB` GPU)
+
+At **`2048 × 2048 × 2048`** (`8.59 billion voxels`, **`32.0 GiB`** uncompressed `RGBA8`), neither uncompressed `M0` nor any SW-expanded `Texture3D` fits in `16 GiB` VRAM. Using tile-streaming GPU encoding (`512 × 256³` tiles, `64 MiB` working texture) + **Direct Decode** raymarching (`1280×720`), `M6`–`M12` all compress and render the full `32.0 GiB` volume directly in VRAM on RTX 5070 Ti:
+
+| Mode (Direct Decode) | Effective Ratio | Compressed VRAM | Full `2048³` GPU Encode | Encode Throughput | Direct Render (512 steps) | Direct Render (2048 Nyquist) | Exact `8.59B`-Voxel PSNR | Density PSNR |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **M6 VBC3D 2-bit** | 10.67:1 | 3,072.0 MiB | 190.6 ms | 180.3 GB/s | 5.54 ms (181 FPS) | 21.10 ms (47.4 FPS) | **69.26 dB** | **68.19 dB** |
+| **M7 VBC3D 1-bit** | 16.00:1 | 2,048.0 MiB | **144.5 ms** | **237.8 GB/s** | 4.63 ms (216 FPS) | **16.36 ms (61.1 FPS)** | 68.21 dB | 66.44 dB |
+| **M8 CG 4³/2³** | 16.00:1 | 2,048.0 MiB | 554.0 ms | 62.0 GB/s | 6.02 ms (166 FPS) | 30.74 ms (32.5 FPS) | 67.48 dB | 65.67 dB |
+| **M9 CG 8³/4³** | 28.44:1 | 1,152.0 MiB | 198.0 ms | 173.6 GB/s | 8.08 ms (124 FPS) | 41.93 ms (23.8 FPS) | 65.25 dB | 64.43 dB |
+| **M10 CG 8³/3³ (35B)** | 58.51:1 | 560.0 MiB | 230.8 ms | 148.9 GB/s | 9.07 ms (110 FPS) | 49.24 ms (20.3 FPS) | 64.98 dB | 63.93 dB |
+| **M11 CG 8³/2³** | **128.00:1** | **256.0 MiB** | 176.3 ms | 194.8 GB/s | **4.19 ms (239 FPS)** | 20.29 ms (49.3 FPS) | 64.56 dB | 63.29 dB |
+| **M12 Adaptive 8³** (`0.008`) | **170.67:1** | **192.0 MiB**\* | **163.2 ms** | **210.6 GB/s** | **3.36 ms (298 FPS)** | **16.57 ms (60.4 FPS)** | 59.59 dB | 57.08 dB |
+
+\*`M12` uses `64.0 MiB` payload + `128.0 MiB` Block Offset Table (`192.0 MiB` total, **99.4% VRAM reduction** vs `32.0 GiB`). Run with `.\build\RealtimeVolumeCompression.exe --benchmark-2048 --no-debug-layer`.
+
+### 4. Visual Benchmark Charts
 
 #### Fixed Compression Ratio (4 / 8 / 16 / 32 / 64 / 128:1)
 | SW Decode Only (`Encode + Copy + Decode` vs `PSNR`) | All Methods incl. HW & Direct (`Encode + Copy + Decode + Render` vs `PSNR`) |

@@ -26,6 +26,7 @@ struct LaunchOptions {
     bool onlyM12 = false;
     float adaptiveRmseOverride = -1.0f;
     std::string captureShowcaseDir;
+    bool benchmark2048 = false;
 };
 
 class Application {

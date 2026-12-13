@@ -30,6 +30,10 @@ cbuffer ControlGridEncodeParams : register(b0)
     uint  FittingMethod;    // 0=Direct, 1=LS, 2=LS+QuantRefine
     float AlphaWeight;
     uint  Pad0;
+    uint3 BlockOffset;
+    uint  PadTile0;
+    uint3 FullBlocksDim;
+    uint  PadTile1;
 };
 
 groupshared float4 gs_vec4[64];
@@ -162,7 +166,9 @@ void EncodeControlGridCS(
     {
         if (gi == 0u)
         {
-            uint blockIdx = (gid.z * BlocksY + gid.y) * BlocksX + gid.x;
+            uint3 fullB = (FullBlocksDim.x > 0u) ? FullBlocksDim : uint3(BlocksX, BlocksY, BlocksZ);
+        uint3 gBlock = gid + BlockOffset;
+        uint blockIdx = (gBlock.z * fullB.y + gBlock.y) * fullB.x + gBlock.x;
             uint baseOff = blockIdx * BlockStrideBytes;
             if (BlockStrideBytes == 16u)
             {
@@ -441,7 +447,9 @@ void EncodeControlGridCS(
     // Step 9: Pack & store block to GPU buffer (Thread 0)
     if (gi == 0u)
     {
-        uint blockIdx = (gid.z * BlocksY + gid.y) * BlocksX + gid.x;
+        uint3 fullB = (FullBlocksDim.x > 0u) ? FullBlocksDim : uint3(BlocksX, BlocksY, BlocksZ);
+        uint3 gBlock = gid + BlockOffset;
+        uint blockIdx = (gBlock.z * fullB.y + gBlock.y) * fullB.x + gBlock.x;
         uint baseOff = blockIdx * BlockStrideBytes;
 
         if (BlockStrideBytes == 16u) // M8 (4^3/2^3) or M11 (8^3/2^3)

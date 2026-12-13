@@ -17,8 +17,14 @@ struct AdaptiveConstants {
     float    alphaWeight;
     uint32_t lossyEmpty;
     float    emptyDensityThreshold;
+
+    uint32_t blockOffset[3];
+    uint32_t payloadBaseOffset;
+
+    uint32_t fullBlocksDim[3];
+    uint32_t padTile1;
 };
-static_assert(sizeof(AdaptiveConstants) == 48); // 12 DWORDs
+static_assert(sizeof(AdaptiveConstants) == 80); // 20 DWORDs
 
 } // namespace
 
@@ -36,7 +42,7 @@ void AdaptiveVBC3DCodec::Initialize(DX12Context* ctx) {
     D3D12_ROOT_PARAMETER params[14]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
-    params[0].Constants.Num32BitValues = 12;
+    params[0].Constants.Num32BitValues = 20;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     for (UINT i = 0; i < 6; ++i) {
@@ -102,7 +108,7 @@ void AdaptiveVBC3DCodec::Encode(
     cb.emptyDensityThreshold = params.adaptiveEmptyDensityThreshold;
 
     cmd->SetComputeRootSignature(m_rootSig.Get());
-    cmd->SetComputeRoot32BitConstants(0, 12, &cb, 0);
+    cmd->SetComputeRoot32BitConstants(0, 20, &cb, 0);
 
     // Note: Bind only the descriptors actually referenced by each pass
     if (profiler) profiler->BeginScope(cmd, ProfileScope::Encode);
@@ -181,6 +187,118 @@ void AdaptiveVBC3DCodec::Encode(
     }
 }
 
+void AdaptiveVBC3DCodec::EncodeTile(
+    ID3D12GraphicsCommandList* cmd,
+    ResourceManager& tileResources,
+    GpuResource& globalMetadata,
+    GpuResource& globalPayload,
+    const CodecParams& params,
+    uint32_t frameSlot,
+    const TileDispatchInfo& tile,
+    GPUProfiler* profiler)
+{
+    const auto& cfg = tileResources.GetConfig();
+    const uint32_t bx = static_cast<uint32_t>(CeilDiv(cfg.width, 8));
+    const uint32_t by = static_cast<uint32_t>(CeilDiv(cfg.height, 8));
+    const uint32_t bz = static_cast<uint32_t>(CeilDiv(cfg.depth, 8));
+    const uint32_t totalBlocks = bx * by * bz;
+    const uint32_t numGroups = static_cast<uint32_t>(CeilDiv(totalBlocks, 256));
+
+    AdaptiveConstants cb{};
+    cb.volumeRes[0] = cfg.width; cb.volumeRes[1] = cfg.height; cb.volumeRes[2] = cfg.depth;
+    cb.blocksX = bx; cb.blocksY = by; cb.blocksZ = bz;
+    cb.totalBlocks = totalBlocks;
+    cb.numGroups = numGroups;
+    cb.errorThresholdSq = params.adaptiveErrorThresholdRmse * params.adaptiveErrorThresholdRmse;
+    cb.alphaWeight = params.vbc3dAlphaWeight;
+    cb.lossyEmpty = params.adaptiveLossyEmpty ? 1u : 0u;
+    cb.emptyDensityThreshold = params.adaptiveEmptyDensityThreshold;
+    cb.blockOffset[0] = tile.offset[0];
+    cb.blockOffset[1] = tile.offset[1];
+    cb.blockOffset[2] = tile.offset[2];
+    cb.payloadBaseOffset = tile.payloadBaseOffset;
+    cb.fullBlocksDim[0] = tile.fullDim[0];
+    cb.fullBlocksDim[1] = tile.fullDim[1];
+    cb.fullBlocksDim[2] = tile.fullDim[2];
+
+    cmd->SetComputeRootSignature(m_rootSig.Get());
+    cmd->SetComputeRoot32BitConstants(0, 20, &cb, 0);
+
+    if (profiler) profiler->BeginScope(cmd, ProfileScope::Encode);
+
+    // Pass 0: ClearStats (u5)
+    tileResources.AdaptiveStatsBuffer().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->SetPipelineState(m_clearStatsPso.Get());
+    cmd->SetComputeRootDescriptorTable(7 + 5, tileResources.AdaptiveStatsBuffer().uav.gpu);
+    cmd->Dispatch(1, 1, 1);
+    tileResources.AdaptiveStatsBuffer().UavBarrier(cmd);
+
+    // Pass 1: Classify (t0 -> u0, u1, u5)
+    tileResources.SourceVolume().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tileResources.AdaptiveBlockModes().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tileResources.AdaptiveBlockSizes().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->SetPipelineState(m_classifyPso.Get());
+    cmd->SetComputeRootDescriptorTable(1 + 0, tileResources.SourceVolume().srv.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 0, tileResources.AdaptiveBlockModes().uav.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 1, tileResources.AdaptiveBlockSizes().uav.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 5, tileResources.AdaptiveStatsBuffer().uav.gpu);
+    cmd->Dispatch(bx, by, bz);
+    tileResources.AdaptiveBlockModes().UavBarrier(cmd);
+    tileResources.AdaptiveBlockSizes().UavBarrier(cmd);
+    tileResources.AdaptiveStatsBuffer().UavBarrier(cmd);
+
+    // Pass 2: Local 256-wide Prefix Sum (t1, t2 -> u2, global u3)
+    tileResources.AdaptiveBlockModes().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tileResources.AdaptiveBlockSizes().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tileResources.AdaptiveGroupSums().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    globalMetadata.Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->SetPipelineState(m_scanGroupsPso.Get());
+    cmd->SetComputeRootDescriptorTable(1 + 1, tileResources.AdaptiveBlockModes().srv.gpu);
+    cmd->SetComputeRootDescriptorTable(1 + 2, tileResources.AdaptiveBlockSizes().srv.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 2, tileResources.AdaptiveGroupSums().uav.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 3, globalMetadata.uav.gpu);
+    cmd->Dispatch(numGroups, 1, 1);
+    tileResources.AdaptiveGroupSums().UavBarrier(cmd);
+    globalMetadata.UavBarrier(cmd);
+
+    // Pass 3: Scan Group Sums (u2, u5)
+    cmd->SetPipelineState(m_scanGroupSumsPso.Get());
+    cmd->SetComputeRootDescriptorTable(7 + 2, tileResources.AdaptiveGroupSums().uav.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 5, tileResources.AdaptiveStatsBuffer().uav.gpu);
+    cmd->Dispatch(1, 1, 1);
+    tileResources.AdaptiveGroupSums().UavBarrier(cmd);
+    tileResources.AdaptiveStatsBuffer().UavBarrier(cmd);
+
+    // Pass 4: Add Group Offsets + PayloadBaseOffset (t3 -> global u3)
+    tileResources.AdaptiveGroupSums().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    cmd->SetPipelineState(m_addGroupOffsetsPso.Get());
+    cmd->SetComputeRootDescriptorTable(1 + 3, tileResources.AdaptiveGroupSums().srv.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 3, globalMetadata.uav.gpu);
+    cmd->Dispatch(numGroups, 1, 1);
+    globalMetadata.UavBarrier(cmd);
+
+    // Pass 5: Pack Variable-Length Payload (t0, global t4 -> global u4)
+    globalMetadata.Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    globalPayload.Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    cmd->SetPipelineState(m_packPso.Get());
+    cmd->SetComputeRootDescriptorTable(1 + 0, tileResources.SourceVolume().srv.gpu);
+    cmd->SetComputeRootDescriptorTable(1 + 4, globalMetadata.srv.gpu);
+    cmd->SetComputeRootDescriptorTable(7 + 4, globalPayload.uav.gpu);
+    cmd->Dispatch(bx, by, bz);
+
+    if (profiler) profiler->EndScope(cmd, ProfileScope::Encode);
+    globalPayload.UavBarrier(cmd);
+
+    if (tileResources.AdaptiveStatsReadback()) {
+        tileResources.AdaptiveStatsBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const uint64_t dstOff = static_cast<uint64_t>(frameSlot % kFrameCount) * ResourceManager::kAdaptiveStatsUints * sizeof(uint32_t);
+        cmd->CopyBufferRegion(
+            tileResources.AdaptiveStatsReadback().Get(), dstOff,
+            tileResources.AdaptiveStatsBuffer().resource.Get(), 0,
+            ResourceManager::kAdaptiveStatsUints * sizeof(uint32_t));
+    }
+}
+
 void AdaptiveVBC3DCodec::Decode(
     ID3D12GraphicsCommandList* cmd,
     ResourceManager& resources,
@@ -202,7 +320,7 @@ void AdaptiveVBC3DCodec::Decode(
 
     cmd->SetComputeRootSignature(m_rootSig.Get());
     cmd->SetPipelineState(m_decodePso.Get());
-    cmd->SetComputeRoot32BitConstants(0, 12, &cb, 0);
+    cmd->SetComputeRoot32BitConstants(0, 20, &cb, 0);
     cmd->SetComputeRootDescriptorTable(1 + 4, resources.AdaptiveMetadata().srv.gpu);
     cmd->SetComputeRootDescriptorTable(1 + 5, resources.AdaptivePayload().srv.gpu);
     cmd->SetComputeRootDescriptorTable(7 + 6, resources.DecodedVolume().uav.gpu);

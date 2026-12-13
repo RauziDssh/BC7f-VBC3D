@@ -21,6 +21,17 @@ public:
         uint32_t frameSlot,
         GPUProfiler* profiler = nullptr);
 
+    // Tiled streaming GPU encode into external global metadata & payload buffers (for 2048^3)
+    void EncodeTile(
+        ID3D12GraphicsCommandList* cmd,
+        ResourceManager& tileResources,
+        GpuResource& globalMetadata,
+        GpuResource& globalPayload,
+        const CodecParams& params,
+        uint32_t frameSlot,
+        const TileDispatchInfo& tile,
+        GPUProfiler* profiler = nullptr);
+
     // Optional Software Decode -> DecodedVolume RGBA8 Texture3D
     void Decode(
         ID3D12GraphicsCommandList* cmd,

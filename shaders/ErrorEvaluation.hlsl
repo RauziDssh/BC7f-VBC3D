@@ -42,6 +42,11 @@ cbuffer EvalParams : register(b0)
 
     float2 UVScale;
     float2 Pad1;
+
+    uint3  TileVoxelOffset;
+    uint   PadTile0;
+    uint3  FullVolumeResolution;
+    uint   PadTile1;
 };
 
 groupshared float gs_sumAbs[256];
@@ -62,8 +67,9 @@ void EvalVolumeErrorCS(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, u
 
     if (all(id < VolumeResolution))
     {
+        uint3 fullRes = (FullVolumeResolution.x > 0u) ? FullVolumeResolution : VolumeResolution;
         float4 src = SourceVolumeTex.Load(int4(id, 0));
-        float4 dec = LoadVolumeVoxelCenter(id, VolumeResolution, BlocksDim, UVScale, BlockStrideBytes);
+        float4 dec = LoadVolumeVoxelCenter(id + TileVoxelOffset, fullRes, BlocksDim, UVScale, BlockStrideBytes);
         float4 d = abs(dec - src);
 
         sAbs = (d.r + d.g + d.b + d.a) * 0.25;

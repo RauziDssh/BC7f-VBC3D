@@ -15,6 +15,10 @@ cbuffer GenerateParams : register(b0)
     uint  EmptyConstant;
     float Pad0;
     float4 ConstantValue;
+    uint3 TileVoxelOffset;
+    uint  PadTile0;
+    uint3 FullVolumeResolution;
+    uint  PadTile1;
 };
 
 uint HashUint(uint x)
@@ -226,6 +230,8 @@ void GenerateVolumeCS(uint3 id : SV_DispatchThreadID)
     if (any(id >= VolumeResolution))
         return;
 
-    float3 uvw = (float3(id) + 0.5) / float3(VolumeResolution);
-    SourceVolume[id] = saturate(EvaluateVolume(uvw, id, Time * Speed));
+    uint3 fullRes = (FullVolumeResolution.x > 0u) ? FullVolumeResolution : VolumeResolution;
+    uint3 globalId = id + TileVoxelOffset;
+    float3 uvw = (float3(globalId) + 0.5) / float3(fullRes);
+    SourceVolume[id] = saturate(EvaluateVolume(uvw, globalId, Time * Speed));
 }
