@@ -1,6 +1,8 @@
 #include "Application.h"
 #include <chrono>
 #include <iostream>
+#include <fstream>
+#include <filesystem>
 #include <iomanip>
 
 namespace rvc {
@@ -232,7 +234,7 @@ void Application::RenderOneInteractiveFrame(float dt) {
 }
 
 int Application::Run(HINSTANCE hInstance, const LaunchOptions& opts) {
-    if (opts.headlessSmoke || opts.headlessBenchmark) return RunHeadless(opts);
+    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty()) return RunHeadless(opts);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -406,10 +408,155 @@ int Application::RunHeadless(const LaunchOptions& opts) {
         }
     }
 
+    if (!opts.captureShowcaseDir.empty()) {
+        std::filesystem::create_directories(opts.captureShowcaseDir);
+        auto saveTexF16 = [&](GpuResource& tex, const std::string& filename) {
+            const uint32_t rw = static_cast<uint32_t>(tex.desc.Width);
+            const uint32_t rh = tex.desc.Height;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT numRows = 0;
+            UINT64 rowSizeInBytes = 0, totalBytes = 0;
+            m_ctx.GetDevice()->GetCopyableFootprints(&tex.desc, 0, 1, 0, &fp, &numRows, &rowSizeInBytes, &totalBytes);
+
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = totalBytes;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            ComPtr<ID3D12Resource> rb;
+            ThrowIfFailed(m_ctx.GetDevice()->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)),
+                "Create showcase readback buffer");
+
+            auto* cmd = m_ctx.BeginSingleTimeCommands();
+            tex.Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = tex.resource.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = rb.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint = fp;
+            cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+            m_ctx.WaitForFenceValue(fv);
+
+            void* mapped = nullptr;
+            D3D12_RANGE rr{ 0, static_cast<SIZE_T>(totalBytes) };
+            ThrowIfFailed(rb->Map(0, &rr, &mapped));
+            std::ofstream ofs(opts.captureShowcaseDir + "/" + filename, std::ios::binary);
+            const uint8_t* ptr = static_cast<const uint8_t*>(mapped);
+            const size_t tightRow = static_cast<size_t>(rw) * 8u; // R16G16B16A16_FLOAT
+            for (uint32_t y = 0; y < rh; ++y) {
+                ofs.write(reinterpret_cast<const char*>(ptr + static_cast<size_t>(y) * fp.Footprint.RowPitch), tightRow);
+            }
+            D3D12_RANGE wr{ 0, 0 };
+            rb->Unmap(0, &wr);
+        };
+
+        struct ShowcaseJob {
+            const char* name;
+            VolumePattern pattern;
+            float timeSec;
+            float camYaw;
+            float camPitch;
+            float camDist;
+            CompressionMode mode;
+            DecodeMethod decodeMethod;
+            float adaptiveRmse;
+            float densityScale;
+        };
+        const ShowcaseJob jobs[] = {
+            { "smoke_m11",     VolumePattern::AnimatedSmoke, 1.2f, 0.55f, 0.30f, 1.75f, CompressionMode::M11_ControlGrid_8_2, DecodeMethod::Software, 0.008f, 4.5f },
+            { "vortex_m10",    VolumePattern::Vortex,        1.0f, 0.40f, 0.38f, 1.85f, CompressionMode::M10_ControlGrid_8_3, DecodeMethod::Software, 0.008f, 5.5f },
+            { "metaballs_m12", VolumePattern::Metaballs,     0.9f, 0.70f, 0.28f, 1.75f, CompressionMode::M12_AdaptiveVBC3D,   DecodeMethod::Software, 0.008f, 6.0f },
+        };
+
+        for (const auto& j : jobs) {
+            m_volParams.pattern = j.pattern;
+            m_volParams.time = j.timeSec;
+            m_codecParams.mode = j.mode;
+            m_codecParams.decodeMethod = j.decodeMethod;
+            m_codecParams.adaptiveErrorThresholdRmse = j.adaptiveRmse;
+            m_camera.yaw = j.camYaw;
+            m_camera.pitch = j.camPitch;
+            m_camera.distance = j.camDist;
+            m_renderParams.densityScale = j.densityScale;
+            m_renderParams.backgroundColor[0] = 0.025f;
+            m_renderParams.backgroundColor[1] = 0.032f;
+            m_renderParams.backgroundColor[2] = 0.048f;
+            ApplyCurrentResourceConfig();
+            m_profiler.ResetHistory();
+
+            for (uint32_t f = 0; f < 45; ++f) {
+                auto* cmd = m_ctx.BeginSingleTimeCommands();
+                const uint32_t slot = m_profiler.BeginFrame(cmd, f, j.mode, j.decodeMethod);
+                m_generator.Generate(cmd, m_resources.SourceVolume(), m_volParams, &m_profiler);
+                m_compression.Execute(cmd, m_resources, m_codecParams, 0, &m_profiler);
+                SampleBinding baseB{ &m_resources.SourceVolume(), nullptr, VolumeSampleKind::Texture3D, 1.0f, 1.0f, 4, 32 };
+                SampleBinding compB = m_compression.GetCompressedSampleBinding(m_resources, m_codecParams);
+                m_renderer.RenderRaymarch(cmd, m_resources, baseB, m_resources.BaselineImage(), m_volParams.width, m_volParams.height, m_volParams.depth, m_renderParams, m_camera, 0u, 0, &m_profiler, ProfileScope::BaselineRender);
+                m_renderer.RenderRaymarch(cmd, m_resources, compB, m_resources.CompressedImage(), m_volParams.width, m_volParams.height, m_volParams.depth, m_renderParams, m_camera, 0u, 0, &m_profiler, ProfileScope::CompressedRender);
+                if (f == 44) {
+                    m_qualityEval.EvaluateVolume(cmd, m_resources, compB, 0, false, &m_profiler);
+                    m_qualityEval.EvaluateImage(cmd, m_resources, 0, 15.0f, true);
+                }
+                m_profiler.EndFrame(cmd);
+                uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+                m_profiler.MarkSubmitted(slot, fv);
+                m_ctx.WaitForFenceValue(fv);
+                m_profiler.CollectCompleted(fv);
+                if (f == 44) {
+                    m_qualityEval.CollectResults(m_resources, 0, true, false);
+                    if (j.mode == CompressionMode::M12_AdaptiveVBC3D) {
+                        m_compression.GetAdaptiveCodec().CollectStats(m_resources, 0);
+                    }
+                }
+            }
+
+            saveTexF16(m_resources.BaselineImage(),   std::string(j.name) + "_orig.f16");
+            saveTexF16(m_resources.CompressedImage(), std::string(j.name) + "_comp.f16");
+            saveTexF16(m_resources.DifferenceImage(), std::string(j.name) + "_diff.f16");
+
+            const auto& qm = m_qualityEval.GetLatestMetrics();
+            const auto encSt = m_profiler.GetStats(ProfileScope::Encode);
+            const auto decSt = m_profiler.GetStats(ProfileScope::Decode);
+            const auto renSt = m_profiler.GetStats(ProfileScope::CompressedRender);
+            const auto& adSt = m_compression.GetAdaptiveCodec().GetLatestStats();
+            const auto mem = MemoryTracker::CalculateLogicalMetrics(
+                m_volParams.width, m_volParams.height, m_volParams.depth,
+                j.mode, 0, j.decodeMethod, m_codecParams.m10Packing,
+                (j.mode == CompressionMode::M12_AdaptiveVBC3D) ? &adSt : nullptr);
+
+            std::cout << std::fixed << std::setprecision(3)
+                      << "[SHOWCASE] " << j.name
+                      << " | Ratio=" << std::setprecision(2) << mem.effectiveCompressionRatio << ":1"
+                      << " | TotalMiB=" << std::setprecision(3) << (static_cast<double>(mem.totalCompressedRepBytes) / (1024.0 * 1024.0))
+                      << " | Enc=" << (encSt.hasData ? encSt.avgMs : 0.0) << "ms"
+                      << " | Dec=" << (decSt.hasData ? decSt.avgMs : 0.0) << "ms"
+                      << " | Ren=" << (renSt.hasData ? renSt.avgMs : 0.0) << "ms"
+                      << " | PSNR=" << std::setprecision(2) << qm.psnr << "dB"
+                      << " | ImgPSNR=" << qm.imagePsnr << "dB\n";
+        }
+    }
+
     if (opts.headlessBenchmark) {
+        if (opts.adaptiveRmseOverride > 0.0f) {
+            m_codecParams.adaptiveErrorThresholdRmse = opts.adaptiveRmseOverride;
+        }
         BenchmarkConfig bc{};
         bc.resolutions = { opts.initialResolution };
         bc.patterns = { VolumePattern::AnimatedSmoke };
+        if (opts.onlyM12) {
+            bc.modes = { CompressionMode::M12_AdaptiveVBC3D };
+        }
         bc.benchmarkBothSwAndDirect = opts.benchBothSwAndDirect;
         bc.warmupFrames = opts.benchWarmup;
         bc.measureFrames = opts.benchMeasure;

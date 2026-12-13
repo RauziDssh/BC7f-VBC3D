@@ -23,6 +23,9 @@ struct LaunchOptions {
     uint32_t initialResolution = 256;
     uint32_t benchWarmup = 30;
     uint32_t benchMeasure = 120;
+    bool onlyM12 = false;
+    float adaptiveRmseOverride = -1.0f;
+    std::string captureShowcaseDir;
 };
 
 class Application {

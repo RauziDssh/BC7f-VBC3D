@@ -22,6 +22,12 @@ int main(int argc, char** argv) {
             opts.benchWarmup = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--measure") == 0 && i + 1 < argc) {
             opts.benchMeasure = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--only-m12") == 0) {
+            opts.onlyM12 = true;
+        } else if (std::strcmp(argv[i], "--adaptive-rmse") == 0 && i + 1 < argc) {
+            opts.adaptiveRmseOverride = static_cast<float>(std::atof(argv[++i]));
+        } else if (std::strcmp(argv[i], "--capture-showcase") == 0 && i + 1 < argc) {
+            opts.captureShowcaseDir = argv[++i];
         }
     }
 

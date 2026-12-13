@@ -1,5 +1,6 @@
 # Build directories & artifacts
 build/
+build_extbench/
 out/
 .vs/
 *.cso
@@ -16,3 +17,9 @@ out/
 imgui.ini
 benchmark_results/*.csv
 benchmark_results/*.txt
+benchmark_results/charts/
+
+# Optional external benchmark libraries (fetched per README)
+external/astc-encoder/
+external/openvdb/
+external/zfp/
