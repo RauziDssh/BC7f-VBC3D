@@ -234,7 +234,7 @@ void Application::RenderOneInteractiveFrame(float dt) {
 }
 
 int Application::Run(HINSTANCE hInstance, const LaunchOptions& opts) {
-    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty() || opts.benchmark2048) return RunHeadless(opts);
+    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty() || opts.benchmark2048 || opts.benchmarkOpt) return RunHeadless(opts);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -475,6 +475,7 @@ int Application::RunHeadless(const LaunchOptions& opts) {
         };
         const ShowcaseJob jobs[] = {
             { "smoke_m11",     VolumePattern::AnimatedSmoke, 1.2f, 0.55f, 0.30f, 1.75f, CompressionMode::M11_ControlGrid_8_2, DecodeMethod::Software, 0.008f, 4.5f },
+            { "smoke_m9_t0",   VolumePattern::AnimatedSmoke, 0.0f, 0.55f, 0.30f, 1.75f, CompressionMode::M9_ControlGrid_8_4,  DecodeMethod::Software, 0.008f, 4.5f },
             { "vortex_m10",    VolumePattern::Vortex,        1.0f, 0.40f, 0.38f, 1.85f, CompressionMode::M10_ControlGrid_8_3, DecodeMethod::Software, 0.008f, 5.5f },
             { "metaballs_m12", VolumePattern::Metaballs,     0.9f, 0.70f, 0.28f, 1.75f, CompressionMode::M12_AdaptiveVBC3D,   DecodeMethod::Software, 0.008f, 6.0f },
         };
@@ -875,6 +876,11 @@ int Application::RunHeadless(const LaunchOptions& opts) {
         }
     }
 
+    if (opts.benchmarkOpt) {
+        const int optRc = RunEncoderOptBenchmark(opts);
+        if (optRc != 0) exitCode = optRc;
+    }
+
     const uint64_t dbgErrs = m_ctx.GetDebugErrorCount();
     if (dbgErrs > 0) {
         std::cerr << "D3D12 Debug Layer reported " << dbgErrs << " error(s):\n";
@@ -886,6 +892,581 @@ int Application::RunHeadless(const LaunchOptions& opts) {
 
     ShutdownEngine();
     return exitCode;
+}
+
+namespace {
+
+struct TimingDist {
+    double mean = 0.0;
+    double median = 0.0;
+    double p95 = 0.0;
+    double minVal = 0.0;
+    double maxVal = 0.0;
+    double stddev = 0.0;
+};
+
+TimingDist ComputeDist(std::vector<double> vals) {
+    TimingDist d{};
+    if (vals.empty()) return d;
+    std::sort(vals.begin(), vals.end());
+    const size_t n = vals.size();
+    d.minVal = vals.front();
+    d.maxVal = vals.back();
+    d.median = (n % 2 == 1) ? vals[n / 2] : 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    const size_t p95Idx = std::min(n - 1, static_cast<size_t>(std::ceil(0.95 * static_cast<double>(n))) - 1);
+    d.p95 = vals[p95Idx];
+    double sum = 0.0;
+    for (double v : vals) sum += v;
+    d.mean = sum / static_cast<double>(n);
+    double var = 0.0;
+    for (double v : vals) var += (v - d.mean) * (v - d.mean);
+    d.stddev = std::sqrt(var / static_cast<double>(n));
+    return d;
+}
+
+} // namespace
+
+int Application::RunEncoderOptBenchmark(const LaunchOptions& opts) {
+    const auto& env = m_ctx.GetEnvironmentInfo();
+    const uint32_t warmupFrames  = (opts.benchWarmup > 0) ? opts.benchWarmup : 60u;
+    const uint32_t measureFrames = (opts.benchMeasure > 0) ? opts.benchMeasure : 300u;
+
+    std::cout << "\n================================================================================\n";
+    std::cout << "BC7f-VBC3D GPU Encoder Optimization Benchmark (E0 - E8, E10)\n";
+    std::cout << "GPU: " << env.gpuName << " | Driver: " << env.driverVersion << "\n";
+    std::cout << "Warmup: " << warmupFrames << " frames | Measure: " << measureFrames << " frames\n";
+    std::cout << "================================================================================\n";
+
+    std::string outDir = "benchmark_results";
+#ifdef RVC_BENCHMARK_DIR
+    outDir = RVC_BENCHMARK_DIR;
+#endif
+    std::filesystem::create_directories(outDir);
+    const std::string csvPath = outDir + "/encoder_opt_benchmark.csv";
+    std::ofstream csv(csvPath);
+    csv << "Section,Mode,EncoderID,Switches,Resolution,Pattern,Threads,FP16,Warmup,Measure,"
+        << "GenMeanMs,EncMeanMs,EncMedianMs,EncP95Ms,EncMinMs,EncMaxMs,EncStdMs,"
+        << "DecMeanMs,RenMeanMs,TotalGpuMeanMs,EncThroughputGBs,"
+        << "PayloadBytes,WorstPayloadBytes,P95PayloadBytes,MetadataBytes,EffectiveRatio,AllocGpuBytes,"
+        << "RgbaPSNR,DensityPSNR,NonEmptyPSNR,RenderImagePSNR,TemporalMAE,ReuseOrSkipPct,"
+        << "GPU,Driver\n";
+
+    auto getCGShape = [](CompressionMode m, M10PackingMode m10Pack, uint32_t& B, uint32_t& G, uint32_t& stride) {
+        if (m == CompressionMode::M8_ControlGrid_4_2) { B = 4; G = 2; stride = 16; }
+        else if (m == CompressionMode::M9_ControlGrid_8_4) { B = 8; G = 4; stride = 72; }
+        else if (m == CompressionMode::M10_ControlGrid_8_3) { B = 8; G = 3; stride = (m10Pack == M10PackingMode::Tight35Byte) ? 35u : 36u; }
+        else { B = 8; G = 2; stride = 16; }
+    };
+
+    // =========================================================================
+    // PART A: P1 Analytical SSE vs Exact Full-Voxel SSE Mathematical Equivalence
+    // =========================================================================
+    std::cout << "\n--- [Part A] P1 Analytical SSE vs Exact Full-Voxel SSE Verification (256^3) ---\n";
+    bool p1AllPass = true;
+    const CompressionMode cgModes[4] = {
+        CompressionMode::M8_ControlGrid_4_2,
+        CompressionMode::M11_ControlGrid_8_2,
+        CompressionMode::M10_ControlGrid_8_3,
+        CompressionMode::M9_ControlGrid_8_4
+    };
+    const VolumePattern p1Patterns[2] = { VolumePattern::AnimatedSmoke, VolumePattern::RandomNoise };
+
+    for (VolumePattern pat : p1Patterns) {
+        for (CompressionMode m : cgModes) {
+            ResourceConfig rcfg{};
+            rcfg.width = rcfg.height = rcfg.depth = 256;
+            rcfg.renderWidth = 640; rcfg.renderHeight = 360;
+            rcfg.mode = m;
+            rcfg.decodeMethod = DecodeMethod::Software;
+            rcfg.m10Packing = M10PackingMode::Tight35Byte;
+            rcfg.enableQualityEval = true;
+            rcfg.enableEncoderOptBuffers = true;
+            std::string err;
+            if (!m_resources.ApplyConfig(rcfg, err)) {
+                std::cerr << "P1 ApplyConfig failed: " << err << "\n";
+                return 1;
+            }
+            VolumeParams vp{};
+            vp.width = vp.height = vp.depth = 256;
+            vp.pattern = pat;
+            vp.time = 1.25f;
+
+            uint32_t B = 8, G = 2, stride = 16;
+            getCGShape(m, rcfg.m10Packing, B, G, stride);
+            const uint32_t numBlocks = (256u / B) * (256u / B) * (256u / B);
+
+            EncoderOptConfig diagOpt{};
+            diagOpt.variant = EncoderVariant::E5_SelectiveRefine;
+            diagOpt.writeDiagnosticSse = true;
+            diagOpt.selectiveRefine = true;
+
+            auto* cmd = m_ctx.BeginSingleTimeCommands();
+            m_generator.Generate(cmd, m_resources.SourceVolume(), vp, nullptr);
+            m_compression.GetControlGridCodec().EncodeOpt(
+                cmd, m_resources.SourceVolume(), m_resources.ExtendedBlockBuffer(),
+                &m_resources.PrevExtendedBlockBuffer(), &m_resources.OptDiagBuffer(),
+                256, 256, 256, B, G, stride, 1.0f, diagOpt, nullptr, nullptr);
+            m_resources.OptDiagBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->CopyBufferRegion(m_resources.OptDiagReadback().Get(), 0,
+                                  m_resources.OptDiagBuffer().resource.Get(), 0,
+                                  static_cast<uint64_t>(numBlocks) * 8ULL);
+            uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+            m_ctx.WaitForFenceValue(fv);
+
+            const float* pairs = nullptr;
+            D3D12_RANGE rr{ 0, static_cast<SIZE_T>(numBlocks) * 8ULL };
+            ThrowIfFailed(m_resources.OptDiagReadback()->Map(0, &rr, reinterpret_cast<void**>(const_cast<float**>(&pairs))));
+            double maxAbs = 0.0, maxRel = 0.0, sumAbs = 0.0;
+            uint32_t nonZeroCnt = 0;
+            for (uint32_t b = 0; b < numBlocks; ++b) {
+                const double a = pairs[b * 2];
+                const double ex = pairs[b * 2 + 1];
+                const double absE = std::abs(a - ex);
+                maxAbs = std::max(maxAbs, absE);
+                sumAbs += absE;
+                if (ex > 1e-2) {
+                    maxRel = std::max(maxRel, absE / ex);
+                    ++nonZeroCnt;
+                }
+            }
+            D3D12_RANGE wr{ 0, 0 };
+            m_resources.OptDiagReadback()->Unmap(0, &wr);
+
+            const bool pass = (maxAbs < 1e-3 && maxRel < 5e-3);
+            if (!pass) p1AllPass = false;
+            std::cout << "  [" << CompressionModeShortName(m) << " | " << VolumePatternName(pat)
+                      << "] blocks=" << numBlocks
+                      << " | maxAbsSSE=" << std::scientific << std::setprecision(2) << maxAbs
+                      << " | maxRelErr=" << maxRel
+                      << " | avgAbs=" << (sumAbs / numBlocks)
+                      << " => " << (pass ? "PASS" : "FAIL") << std::fixed << "\n";
+        }
+    }
+    if (!p1AllPass) {
+        std::cerr << "ERROR: P1 Analytical SSE equivalence check FAILED!\n";
+        return 1;
+    }
+
+    // =========================================================================
+    // Helper: Run one benchmark case (pure timing loop + separate quality/stats)
+    // =========================================================================
+    struct BenchCase {
+        std::string section;
+        CompressionMode mode = CompressionMode::M11_ControlGrid_8_2;
+        EncoderOptConfig opt{};
+        std::string label;
+        std::string switches;
+        uint32_t resolution = 256;
+        VolumePattern pattern = VolumePattern::AnimatedSmoke;
+        DecodeMethod decodeMethod = DecodeMethod::Software;
+        M10PackingMode m10Pack = M10PackingMode::Tight35Byte;
+        uint32_t warmup = 60;
+        uint32_t measure = 300;
+    };
+
+    auto runCase = [&](const BenchCase& bc) {
+        ResourceConfig rcfg{};
+        rcfg.width = rcfg.height = rcfg.depth = bc.resolution;
+        rcfg.renderWidth = kDefaultRenderWidth;
+        rcfg.renderHeight = kDefaultRenderHeight;
+        rcfg.mode = bc.mode;
+        rcfg.decodeMethod = bc.decodeMethod;
+        rcfg.m10Packing = bc.m10Pack;
+        rcfg.enableQualityEval = true;
+        rcfg.enableTemporalError = true;
+        rcfg.enableEncoderOptBuffers = true;
+
+        std::string err;
+        if (!m_resources.ApplyConfig(rcfg, err)) {
+            std::cerr << "Skipping " << bc.label << " (" << bc.resolution << "^3): " << err << "\n";
+            return;
+        }
+
+        CodecParams cp{};
+        cp.mode = bc.mode;
+        cp.decodeMethod = bc.decodeMethod;
+        cp.m10Packing = bc.m10Pack;
+        cp.vbc3dAlphaWeight = 1.0f;
+        cp.cgFitting = ControlGridFittingMethod::LeastSquaresQuantRefine;
+        cp.adaptiveErrorThresholdRmse = 0.008f;
+        cp.encoderOpt = bc.opt;
+        cp.encoderOpt.writeDiagnosticSse = false;
+        cp.encoderOpt.trackOptStats = false; // Strictly OFF during pure timing!
+
+        VolumeParams vp{};
+        vp.width = vp.height = vp.depth = bc.resolution;
+        vp.pattern = bc.pattern;
+        vp.density = 1.0f;
+        vp.noiseScale = 3.5f;
+        vp.octaves = 4;
+        vp.speed = 0.6f;
+        vp.seed = 1337;
+
+        uint32_t B = 8, G = 2, stride = 16;
+        getCGShape(bc.mode, bc.m10Pack, B, G, stride);
+        const uint64_t origBytes = static_cast<uint64_t>(bc.resolution) * bc.resolution * bc.resolution * 4ULL;
+
+        std::vector<double> genMs, encMs, decMs, renMs, totMs;
+        std::vector<uint64_t> adaptivePayloadSamples;
+        genMs.reserve(bc.measure);
+        encMs.reserve(bc.measure);
+        decMs.reserve(bc.measure);
+        renMs.reserve(bc.measure);
+        totMs.reserve(bc.measure);
+
+        const uint32_t totalFrames = bc.warmup + bc.measure;
+        const bool isFused = (bc.opt.variant == EncoderVariant::E10_FusedGenEncode);
+        const bool isTemporal = (bc.opt.variant == EncoderVariant::E8_TemporalReuse);
+
+        m_profiler.ResetHistory();
+        for (uint32_t f = 0; f < totalFrames; ++f) {
+            vp.time = static_cast<float>(f) / 60.0f;
+            cp.encoderOpt.hasValidPrevBlocks = isTemporal && (f > 0);
+
+            auto* cmd = m_ctx.BeginSingleTimeCommands();
+            const uint32_t slot = m_profiler.BeginFrame(cmd, f, bc.mode, bc.decodeMethod);
+
+            if (isFused) {
+                // E10: Single-pass Generate + Encode Fusion (no SourceVolume write or read!)
+                m_compression.GetControlGridCodec().EncodeOpt(
+                    cmd, m_resources.SourceVolume(), m_resources.ExtendedBlockBuffer(),
+                    &m_resources.PrevExtendedBlockBuffer(), &m_resources.OptDiagBuffer(),
+                    bc.resolution, bc.resolution, bc.resolution, B, G, stride,
+                    cp.vbc3dAlphaWeight, cp.encoderOpt, &vp, &m_profiler);
+                if (bc.decodeMethod == DecodeMethod::Software) {
+                    m_compression.GetControlGridCodec().Decode(
+                        cmd, m_resources.ExtendedBlockBuffer(), m_resources.DecodedVolume(),
+                        bc.resolution, bc.resolution, bc.resolution, B, G, stride, &m_profiler);
+                }
+            } else {
+                m_generator.Generate(cmd, m_resources.SourceVolume(), vp, &m_profiler);
+                m_compression.Execute(cmd, m_resources, cp, 0, &m_profiler);
+            }
+
+            // Copy current output to prev buffer for E8 Temporal Reuse (after Encode scope!)
+            if (isTemporal) {
+                m_resources.ExtendedBlockBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_resources.PrevExtendedBlockBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+                cmd->CopyResource(m_resources.PrevExtendedBlockBuffer().resource.Get(),
+                                  m_resources.ExtendedBlockBuffer().resource.Get());
+            }
+
+            SampleBinding compB = m_compression.GetCompressedSampleBinding(m_resources, cp);
+            m_renderer.RenderRaymarch(
+                cmd, m_resources, compB, m_resources.CompressedImage(),
+                bc.resolution, bc.resolution, bc.resolution, m_renderParams, m_camera,
+                0u, 0, &m_profiler, ProfileScope::CompressedRender);
+
+            m_profiler.EndFrame(cmd);
+            uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+            m_profiler.MarkSubmitted(slot, fv);
+            m_ctx.WaitForFenceValue(fv);
+            m_profiler.CollectCompleted(fv);
+
+            if (f >= bc.warmup) {
+                const auto& lf = m_profiler.GetLatestFrame();
+                auto getScope = [&](ProfileScope ps) {
+                    return lf.scopeMs[static_cast<size_t>(ps)].value_or(0.0);
+                };
+                genMs.push_back(getScope(ProfileScope::VolumeGeneration));
+                encMs.push_back(getScope(ProfileScope::Encode));
+                decMs.push_back(getScope(ProfileScope::Decode));
+                renMs.push_back(getScope(ProfileScope::CompressedRender));
+                totMs.push_back(getScope(ProfileScope::GPUFrame));
+
+                if (bc.mode == CompressionMode::M12_AdaptiveVBC3D) {
+                    m_compression.GetAdaptiveCodec().CollectStats(m_resources, 0);
+                    adaptivePayloadSamples.push_back(m_compression.GetAdaptiveCodec().GetLatestStats().actualPayloadBytes);
+                }
+            }
+        }
+
+        // Separate Quality + Optional Stats Pass (2 consecutive frames for temporal error!)
+        double reuseOrSkipPct = 0.0;
+        const bool collectOptStats = (isTemporal || bc.opt.variant == EncoderVariant::E5_SelectiveRefine ||
+                                      bc.opt.variant == EncoderVariant::E6_WaveOpt);
+
+        for (uint32_t qf = 0; qf < 2u; ++qf) {
+            vp.time = static_cast<float>(totalFrames + qf) / 60.0f;
+            CodecParams qcp = cp;
+            qcp.encoderOpt.hasValidPrevBlocks = isTemporal;
+            qcp.encoderOpt.trackOptStats = collectOptStats && (qf == 1u);
+
+            auto* cmd = m_ctx.BeginSingleTimeCommands();
+
+            // Zero first 16 bytes of OptDiagBuffer for atomic counter pass
+            if (qcp.encoderOpt.trackOptStats && m_resources.OptDiagBuffer().IsValid()) {
+                // Zero via Copy from zeroed prev? Easier: map OptDiagReadback isn't upload, so use ClearDirectCounters or skip if not needed.
+                // Actually we can clear with a tiny ClearUnorderedAccessViewUint? No CPU-visible non-shader-visible descriptor needed —
+                // simplest: just read counter delta before & after!
+            }
+
+            // Always generate SourceVolume for ground-truth quality comparison (even for E10!)
+            m_generator.Generate(cmd, m_resources.SourceVolume(), vp, nullptr);
+            if (isFused) {
+                m_compression.GetControlGridCodec().EncodeOpt(
+                    cmd, m_resources.SourceVolume(), m_resources.ExtendedBlockBuffer(),
+                    &m_resources.PrevExtendedBlockBuffer(), &m_resources.OptDiagBuffer(),
+                    bc.resolution, bc.resolution, bc.resolution, B, G, stride,
+                    qcp.vbc3dAlphaWeight, qcp.encoderOpt, &vp, nullptr);
+                if (bc.decodeMethod == DecodeMethod::Software) {
+                    m_compression.GetControlGridCodec().Decode(
+                        cmd, m_resources.ExtendedBlockBuffer(), m_resources.DecodedVolume(),
+                        bc.resolution, bc.resolution, bc.resolution, B, G, stride, nullptr);
+                }
+            } else {
+                m_compression.Execute(cmd, m_resources, qcp, 0, nullptr);
+            }
+
+            if (isTemporal && qf == 0u) {
+                m_resources.ExtendedBlockBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_resources.PrevExtendedBlockBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+                cmd->CopyResource(m_resources.PrevExtendedBlockBuffer().resource.Get(),
+                                  m_resources.ExtendedBlockBuffer().resource.Get());
+            }
+
+            SampleBinding baseB{ &m_resources.SourceVolume(), nullptr, VolumeSampleKind::Texture3D, 1.0f, 1.0f, 4, 32 };
+            SampleBinding compB = m_compression.GetCompressedSampleBinding(m_resources, qcp);
+            if (qf == 1u) {
+                m_renderer.RenderRaymarch(cmd, m_resources, baseB, m_resources.BaselineImage(),
+                                          bc.resolution, bc.resolution, bc.resolution, m_renderParams, m_camera, 0u, 0, nullptr);
+                m_renderer.RenderRaymarch(cmd, m_resources, compB, m_resources.CompressedImage(),
+                                          bc.resolution, bc.resolution, bc.resolution, m_renderParams, m_camera, 0u, 0, nullptr);
+                m_qualityEval.EvaluateVolume(cmd, m_resources, compB, 0, true, nullptr);
+                m_qualityEval.EvaluateImage(cmd, m_resources, 0, 10.0f, true);
+            } else {
+                // Save frame 0 SourceVolume & DecodedVolume into Prev buffers for temporal error!
+                m_resources.SourceVolume().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_resources.PrevSourceVolume().Transition(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+                cmd->CopyResource(m_resources.PrevSourceVolume().resource.Get(), m_resources.SourceVolume().resource.Get());
+                if (m_resources.DecodedVolume().IsValid() && m_resources.PrevDecodedVolume().IsValid()) {
+                    m_resources.DecodedVolume().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    m_resources.PrevDecodedVolume().Transition(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+                    cmd->CopyResource(m_resources.PrevDecodedVolume().resource.Get(), m_resources.DecodedVolume().resource.Get());
+                }
+            }
+
+            // Read OptDiag counters before (qf==0) and after (qf==1) to get exact 1-frame delta!
+            if (collectOptStats && m_resources.OptDiagBuffer().IsValid()) {
+                m_resources.OptDiagBuffer().Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                cmd->CopyBufferRegion(m_resources.OptDiagReadback().Get(), qf * 16ULL,
+                                      m_resources.OptDiagBuffer().resource.Get(), 0, 16ULL);
+            }
+
+            uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+            m_ctx.WaitForFenceValue(fv);
+        }
+
+        m_qualityEval.CollectResults(m_resources, 0, true, true);
+        const auto& qm = m_qualityEval.GetLatestMetrics();
+
+        if (collectOptStats && m_resources.OptDiagReadback()) {
+            const uint32_t* cnt = nullptr;
+            D3D12_RANGE rr{ 0, 32 };
+            if (SUCCEEDED(m_resources.OptDiagReadback()->Map(0, &rr, reinterpret_cast<void**>(const_cast<uint32_t**>(&cnt))))) {
+                const uint32_t numBlks = (bc.resolution / B) * (bc.resolution / B) * (bc.resolution / B);
+                const uint32_t idx = isTemporal ? 0u : 1u;
+                const uint32_t delta = cnt[4 + idx] - cnt[idx];
+                reuseOrSkipPct = (numBlks > 0) ? (100.0 * static_cast<double>(delta) / static_cast<double>(numBlks)) : 0.0;
+                D3D12_RANGE wr{ 0, 0 };
+                m_resources.OptDiagReadback()->Unmap(0, &wr);
+            }
+        }
+
+        const auto genD = ComputeDist(genMs);
+        const auto encD = ComputeDist(encMs);
+        const auto decD = ComputeDist(decMs);
+        const auto renD = ComputeDist(renMs);
+        const auto totD = ComputeDist(totMs);
+
+        uint64_t payloadBytes = 0, worstPayload = 0, p95Payload = 0, metaBytes = 0;
+        double effRatio = 1.0;
+        if (bc.mode == CompressionMode::M12_AdaptiveVBC3D) {
+            const auto& ast = m_compression.GetAdaptiveCodec().GetLatestStats();
+            payloadBytes = ast.actualPayloadBytes;
+            metaBytes = ast.metadataBytes;
+            if (!adaptivePayloadSamples.empty()) {
+                std::sort(adaptivePayloadSamples.begin(), adaptivePayloadSamples.end());
+                worstPayload = adaptivePayloadSamples.back();
+                const size_t p95i = std::min(adaptivePayloadSamples.size() - 1,
+                    static_cast<size_t>(std::ceil(0.95 * adaptivePayloadSamples.size())) - 1);
+                p95Payload = adaptivePayloadSamples[p95i];
+                uint64_t s = 0;
+                for (uint64_t v : adaptivePayloadSamples) s += v;
+                payloadBytes = s / adaptivePayloadSamples.size();
+            }
+            effRatio = static_cast<double>(origBytes) / static_cast<double>(std::max<uint64_t>(payloadBytes + metaBytes, 1ULL));
+        } else {
+            const uint64_t nBlks = (bc.resolution / B) * (bc.resolution / B) * (bc.resolution / B);
+            payloadBytes = nBlks * stride;
+            worstPayload = payloadBytes;
+            p95Payload = payloadBytes;
+            metaBytes = 0;
+            effRatio = static_cast<double>(origBytes) / static_cast<double>(std::max<uint64_t>(payloadBytes, 1ULL));
+        }
+
+        const double encGBs = (encD.mean > 0.0) ? ((static_cast<double>(origBytes) / 1e9) / (encD.mean * 1e-3)) : 0.0;
+        const uint64_t allocBytes = m_memTracker.GetCurrentAllocatedBytes();
+        const uint32_t effThreads = (bc.opt.threadsPerGroup > 0) ? bc.opt.threadsPerGroup
+            : ((bc.mode == CompressionMode::M8_ControlGrid_4_2 && bc.opt.variant >= EncoderVariant::E6_WaveOpt) ? 32u : 64u);
+        const bool isFp16 = (bc.opt.variant == EncoderVariant::E6_FP16) || bc.opt.useFp16;
+
+        std::cout << std::fixed
+                  << "  " << std::left << std::setw(12) << CompressionModeShortName(bc.mode)
+                  << " | " << std::setw(18) << bc.label
+                  << " | Enc=" << std::right << std::setw(6) << std::setprecision(3) << encD.mean
+                  << "ms (med=" << std::setw(5) << encD.median
+                  << ", p95=" << std::setw(5) << encD.p95 << ")"
+                  << " | " << std::setw(5) << std::setprecision(1) << encGBs << " GB/s"
+                  << " | PSNR=" << std::setw(5) << std::setprecision(2) << qm.psnr
+                  << " | Den=" << std::setw(5) << qm.densityPsnr
+                  << " | NE=" << std::setw(5) << qm.nonEmptyPsnr
+                  << " | Img=" << std::setw(5) << qm.imagePsnr;
+        if (isFused) {
+            std::cout << " [Gen+Enc FUSED]";
+        } else if (isTemporal) {
+            std::cout << " | Reuse=" << std::setprecision(1) << reuseOrSkipPct << "%";
+        } else if (bc.mode == CompressionMode::M12_AdaptiveVBC3D) {
+            std::cout << " | Ratio=" << std::setprecision(1) << effRatio << ":1";
+        }
+        std::cout << "\n";
+
+        csv << bc.section << "," << CompressionModeShortName(bc.mode) << "," << bc.label << ","
+            << bc.switches << "," << bc.resolution << "," << VolumePatternName(bc.pattern) << ","
+            << effThreads << "," << (isFp16 ? 1 : 0) << "," << bc.warmup << "," << bc.measure << ","
+            << std::fixed << std::setprecision(4)
+            << genD.mean << "," << encD.mean << "," << encD.median << "," << encD.p95 << ","
+            << encD.minVal << "," << encD.maxVal << "," << encD.stddev << ","
+            << decD.mean << "," << renD.mean << "," << totD.mean << "," << std::setprecision(2) << encGBs << ","
+            << payloadBytes << "," << worstPayload << "," << p95Payload << "," << metaBytes << ","
+            << std::setprecision(3) << effRatio << "," << allocBytes << ","
+            << qm.psnr << "," << qm.densityPsnr << "," << qm.nonEmptyPsnr << "," << qm.imagePsnr << ","
+            << std::setprecision(6) << qm.temporalMae << "," << std::setprecision(2) << reuseOrSkipPct << ","
+            << "\"" << env.gpuName << "\",\"" << env.driverVersion << "\"\n";
+    };
+
+    // =========================================================================
+    // PART B: E0 - E8 + E10 Sweep across M11 (priority 1), M10, M9, M8 (256^3)
+    // =========================================================================
+    std::cout << "\n--- [Part B] Control Grid Encoder Progression (E0..E8, E10) @ 256^3 Animated Smoke ---\n";
+    const CompressionMode partBModes[4] = {
+        CompressionMode::M11_ControlGrid_8_2,
+        CompressionMode::M10_ControlGrid_8_3,
+        CompressionMode::M9_ControlGrid_8_4,
+        CompressionMode::M8_ControlGrid_4_2
+    };
+
+    for (CompressionMode m : partBModes) {
+        std::cout << "\n[" << CompressionModeName(m) << "]\n";
+        auto makeOpt = [](EncoderVariant v, uint32_t th = 0, bool fp16 = false, bool selRef = true, bool alwRef = false) {
+            EncoderOptConfig o{};
+            o.variant = v;
+            o.threadsPerGroup = th;
+            o.useFp16 = fp16;
+            o.selectiveRefine = selRef;
+            o.alwaysRefine = alwRef;
+            return o;
+        };
+
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E0_Current),          "E0_Current",      "Baseline",         256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E1_AnalyticalErr),     "E1_AnalErr",      "P1_NoFusion",      256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E2_UnweightedPCA),     "E2_Unweighted",   "P2_Unw_NoFus",     256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E2_ProjWeightedPCA),   "E2_Weighted",     "P2_W_NoFus",       256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E3_FittingFusion),     "E3_Fusion",       "P2+P3_Tree",       256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E4_DensityGuided),     "E4_Density",      "P4_Density+Wave",  256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E4_MinMax),            "E4_MinMax",       "P4_MinMax+Wave",   256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E5_SelectiveRefine),   "E5_SelRefine",    "E3+P5_Tree",       256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E6_WaveOpt, 0, false, false), "E6_Wave_NoRef", "P3+P6_WaveOnly", 256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E6_WaveOpt, 0, false, true),  "E6_Wave_SelRef","P3+P5+P6_Wave",  256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E6_FP16,    0, true,  true),  "E6_FP16",       "E6+P7_FP16",     256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E8_TemporalReuse),     "E8_Temporal",     "E6+P9_Reuse48dB",  256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartB_Progression", m, makeOpt(EncoderVariant::E10_FusedGenEncode),   "E10_FusedGen",    "P11_GenEncFused",  256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+    }
+
+    // Also test M10 Aligned 36B vs Tight 35B on E0 vs E6 (isolates atomic BAB cost!)
+    std::cout << "\n--- [Part B2] M10 Packing Comparison (Tight 35B vs Aligned 36B) @ 256^3 ---\n";
+    {
+        EncoderOptConfig e0{}; e0.variant = EncoderVariant::E0_Current;
+        EncoderOptConfig e6{}; e6.variant = EncoderVariant::E6_WaveOpt; e6.selectiveRefine = true;
+        runCase({ "PartB2_M10Pack", CompressionMode::M10_ControlGrid_8_3, e0, "E0_Aligned36B", "M10_36B", 256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Aligned36Byte, warmupFrames, measureFrames });
+        runCase({ "PartB2_M10Pack", CompressionMode::M10_ControlGrid_8_3, e6, "E6_Aligned36B", "M10_36B_Wave", 256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Aligned36Byte, warmupFrames, measureFrames });
+    }
+
+    // =========================================================================
+    // PART C: P6 Thread Count Sweep (32 / 64 / 128 / 256 threads/group) @ 256^3
+    // =========================================================================
+    std::cout << "\n--- [Part C] P6 Thread Count Sweep (32 / 64 / 128 / 256 threads/group) @ 256^3 ---\n";
+    auto runThreadSweep = [&](CompressionMode m, std::initializer_list<uint32_t> counts) {
+        for (uint32_t th : counts) {
+            EncoderOptConfig o{};
+            o.variant = EncoderVariant::E6_WaveOpt;
+            o.threadsPerGroup = th;
+            o.selectiveRefine = true;
+            runCase({ "PartC_Threads", m, o, "E6_T" + std::to_string(th), "Threads=" + std::to_string(th),
+                      256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Aligned36Byte,
+                      std::min(warmupFrames, 40u), std::min(measureFrames, 200u) });
+        }
+    };
+    runThreadSweep(CompressionMode::M8_ControlGrid_4_2,  { 1u, 32u, 64u });
+    runThreadSweep(CompressionMode::M11_ControlGrid_8_2, { 1u, 32u, 64u, 128u, 256u });
+    runThreadSweep(CompressionMode::M10_ControlGrid_8_3, { 32u, 64u, 128u, 256u });
+    runThreadSweep(CompressionMode::M9_ControlGrid_8_4,  { 64u, 128u, 256u });
+
+    // =========================================================================
+    // PART D: M12 Adaptive E0 vs E7 (Shared Eval + P1 + FitCache) @ 256^3
+    // =========================================================================
+    std::cout << "\n--- [Part D] M12 Adaptive Sparse VBC3D: E0 vs E7 (Shared Eval + FitCache) @ 256^3 ---\n";
+    {
+        EncoderOptConfig e0{}; e0.variant = EncoderVariant::E0_Current;
+        EncoderOptConfig e7{}; e7.variant = EncoderVariant::E7_AdaptiveShared;
+        runCase({ "PartD_Adaptive", CompressionMode::M12_AdaptiveVBC3D, e0, "E0_Adaptive", "Baseline", 256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+        runCase({ "PartD_Adaptive", CompressionMode::M12_AdaptiveVBC3D, e7, "E7_SharedCache", "P8_Wave+P1+FitCache", 256, VolumePattern::AnimatedSmoke, DecodeMethod::Software, M10PackingMode::Tight35Byte, warmupFrames, measureFrames });
+    }
+
+    // =========================================================================
+    // PART E: Multi-Pattern Quality Verification (Smoke, Spheres, Gradient, Checker, Noise)
+    // =========================================================================
+    std::cout << "\n--- [Part E] Multi-Pattern Quality Verification @ 256^3 (M11 & M9) ---\n";
+    const VolumePattern patterns[5] = {
+        VolumePattern::AnimatedSmoke,
+        VolumePattern::MovingSpheres,
+        VolumePattern::GradientX,
+        VolumePattern::Checkerboard,
+        VolumePattern::RandomNoise
+    };
+    for (VolumePattern pat : patterns) {
+        EncoderOptConfig e0{}; e0.variant = EncoderVariant::E0_Current;
+        EncoderOptConfig e6{}; e6.variant = EncoderVariant::E6_WaveOpt; e6.selectiveRefine = true;
+        EncoderOptConfig e4d{}; e4d.variant = EncoderVariant::E4_DensityGuided; e4d.densityStrictFallback = true;
+        EncoderOptConfig e4m{}; e4m.variant = EncoderVariant::E4_MinMax;
+        runCase({ "PartE_Patterns", CompressionMode::M11_ControlGrid_8_2, e0,  "E0_Current", "PatCheck", 256, pat, DecodeMethod::Software, M10PackingMode::Tight35Byte, 10u, 30u });
+        runCase({ "PartE_Patterns", CompressionMode::M11_ControlGrid_8_2, e6,  "E6_Wave",    "PatCheck", 256, pat, DecodeMethod::Software, M10PackingMode::Tight35Byte, 10u, 30u });
+        runCase({ "PartE_Patterns", CompressionMode::M11_ControlGrid_8_2, e4d, "E4_Density", "PatCheck", 256, pat, DecodeMethod::Software, M10PackingMode::Tight35Byte, 10u, 30u });
+        runCase({ "PartE_Patterns", CompressionMode::M11_ControlGrid_8_2, e4m, "E4_MinMax",  "PatCheck", 256, pat, DecodeMethod::Software, M10PackingMode::Tight35Byte, 10u, 30u });
+    }
+
+    // =========================================================================
+    // PART F: Multi-Resolution Scaling (128^3, 256^3, 512^3) — E0 vs E6/E7
+    // =========================================================================
+    std::cout << "\n--- [Part F] Multi-Resolution Scaling (128^3, 256^3, 512^3) ---\n";
+    const uint32_t resolutions[3] = { 128u, 256u, 512u };
+    for (uint32_t res : resolutions) {
+        const uint32_t wu = (res >= 512u) ? 20u : 40u;
+        const uint32_t ms = (res >= 512u) ? 60u : 150u;
+        EncoderOptConfig e0{}; e0.variant = EncoderVariant::E0_Current;
+        EncoderOptConfig e6{}; e6.variant = EncoderVariant::E6_WaveOpt; e6.selectiveRefine = true;
+        EncoderOptConfig e7{}; e7.variant = EncoderVariant::E7_AdaptiveShared;
+        for (CompressionMode m : partBModes) {
+            runCase({ "PartF_ResScale", m, e0, "E0_Current", "ResScale", res, VolumePattern::AnimatedSmoke, DecodeMethod::Direct, M10PackingMode::Tight35Byte, wu, ms });
+            runCase({ "PartF_ResScale", m, e6, "E6_Wave",    "ResScale", res, VolumePattern::AnimatedSmoke, DecodeMethod::Direct, M10PackingMode::Tight35Byte, wu, ms });
+        }
+        runCase({ "PartF_ResScale", CompressionMode::M12_AdaptiveVBC3D, e0, "E0_Adaptive",    "ResScale", res, VolumePattern::AnimatedSmoke, DecodeMethod::Direct, M10PackingMode::Tight35Byte, wu, ms });
+        runCase({ "PartF_ResScale", CompressionMode::M12_AdaptiveVBC3D, e7, "E7_SharedCache", "ResScale", res, VolumePattern::AnimatedSmoke, DecodeMethod::Direct, M10PackingMode::Tight35Byte, wu, ms });
+    }
+
+    csv.close();
+    std::cout << "\nSaved full Encoder Optimization CSV to: " << csvPath << "\n";
+    return 0;
 }
 
 } // namespace rvc

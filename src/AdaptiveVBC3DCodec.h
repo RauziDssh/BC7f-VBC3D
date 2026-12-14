@@ -52,6 +52,9 @@ private:
     ComPtr<ID3D12PipelineState> m_addGroupOffsetsPso;
     ComPtr<ID3D12PipelineState> m_packPso;
     ComPtr<ID3D12PipelineState> m_decodePso;
+    // E7 (P8) optimized Classify & FitCache Pack PSOs
+    ComPtr<ID3D12PipelineState> m_classifyOptPso;
+    ComPtr<ID3D12PipelineState> m_packOptPso;
 
     AdaptiveStats m_stats{};
 };

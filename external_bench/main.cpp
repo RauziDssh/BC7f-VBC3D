@@ -104,6 +104,17 @@ int main(int argc, char** argv) {
                 skipZfp = true;
             } else if (std::strcmp(argv[i], "--skip-nanovdb") == 0) {
                 skipNvdb = true;
+            } else if (std::strcmp(argv[i], "--dump-twitter") == 0 && i + 1 < argc) {
+                cfg.dumpDir = argv[++i];
+                cfg.camYaw = 0.55f;
+                cfg.camPitch = 0.30f;
+                cfg.camDistance = 1.75f;
+                cfg.densityScale = 4.5f;
+                cfg.bgColor[0] = 0.025f;
+                cfg.bgColor[1] = 0.032f;
+                cfg.bgColor[2] = 0.048f;
+                skipAstc = true;
+                skipNvdb = true;
             }
         }
 
@@ -121,6 +132,14 @@ int main(int argc, char** argv) {
 
         extbench::ReferenceData ref{};
         extbench::InitReferenceData(cfg, ref);
+        if (!cfg.dumpDir.empty()) {
+            std::filesystem::create_directories(cfg.dumpDir);
+            uint64_t imgFloats = static_cast<uint64_t>(cfg.renderWidth) * cfg.renderHeight * 4;
+            std::vector<float> h_ref(imgFloats);
+            cudaMemcpy(h_ref.data(), ref.d_refRender, imgFloats * sizeof(float), cudaMemcpyDeviceToHost);
+            std::ofstream ofs(cfg.dumpDir + "/cuda_orig_render.f32", std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(h_ref.data()), h_ref.size() * sizeof(float));
+        }
         std::cout << "Reference generated in " << std::fixed << std::setprecision(3) << ref.genMs
                   << " ms | Active voxels (alpha>0): " << std::setprecision(2) << (ref.activeVoxelRatio * 100.0)
                   << "% | CUDA HW Tex3D Baseline Render: " << std::setprecision(3) << ref.baselineRenderMs << " ms\n\n";

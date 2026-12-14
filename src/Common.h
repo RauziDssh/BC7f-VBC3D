@@ -288,6 +288,58 @@ struct DirectOptFlags {
     }
 };
 
+// Encoder optimization variants (BC7f-VBC3D_Encoder_Optimization.md Section 15)
+enum class EncoderVariant : uint32_t {
+    E0_Current          = 0,  // Original analytical encoder (preserved untouched)
+    E1_AnalyticalErr    = 1,  // E0 + P1 analytical error (no fusion, tree reduction)
+    E2_UnweightedPCA    = 2,  // P2 unweighted control-point PCA (isolated, no fusion)
+    E2_ProjWeightedPCA  = 3,  // P2 projected weighted PCA (isolated, no fusion)
+    E3_FittingFusion    = 4,  // E2 + P3 fitting fusion + P1 analytical error (tree reduction)
+    E4_DensityGuided    = 5,  // P4 density-guided regression endpoints (w/ PCA fallback)
+    E4_MinMax           = 6,  // P4 bounding-box min/max endpoints
+    E5_SelectiveRefine  = 7,  // E3 + P5 selective analytical endpoint refit
+    E6_WaveOpt          = 8,  // E5 + P6 wave reduction & specialized thread layout
+    E6_FP16             = 9,  // E6 + P7 native FP16 math w/ FP32 accumulation
+    E7_AdaptiveShared   = 10, // E6 + P8 M12 shared evaluation & FitCache
+    E8_TemporalReuse    = 11, // E6 + P9 temporal reuse via P1 analytical error
+    E10_FusedGenEncode  = 12, // P11 procedural generate + E6 encode fusion
+    Count
+};
+
+inline const char* EncoderVariantId(EncoderVariant v) {
+    switch (v) {
+        case EncoderVariant::E0_Current:         return "E0";
+        case EncoderVariant::E1_AnalyticalErr:   return "E1";
+        case EncoderVariant::E2_UnweightedPCA:   return "E2_Unweighted";
+        case EncoderVariant::E2_ProjWeightedPCA: return "E2_Weighted";
+        case EncoderVariant::E3_FittingFusion:   return "E3";
+        case EncoderVariant::E4_DensityGuided:   return "E4_Density";
+        case EncoderVariant::E4_MinMax:          return "E4_MinMax";
+        case EncoderVariant::E5_SelectiveRefine: return "E5";
+        case EncoderVariant::E6_WaveOpt:         return "E6_Wave";
+        case EncoderVariant::E6_FP16:            return "E6_FP16";
+        case EncoderVariant::E7_AdaptiveShared:  return "E7";
+        case EncoderVariant::E8_TemporalReuse:   return "E8_Temporal";
+        case EncoderVariant::E10_FusedGenEncode: return "E10_FusedGen";
+        default:                                 return "Unknown";
+    }
+}
+
+struct EncoderOptConfig {
+    EncoderVariant variant = EncoderVariant::E0_Current;
+    uint32_t threadsPerGroup = 0;       // 0 = auto (32 for M8, 64 for M9/M10/M11)
+    bool useFp16 = false;
+    bool useWave = true;
+    bool selectiveRefine = true;
+    bool alwaysRefine = false;
+    bool densityStrictFallback = true;
+    bool writeDiagnosticSse = false;    // For P1 analytical vs exact SSE verification ONLY
+    bool trackOptStats = false;         // Atomic reuse/skip counters (OFF in pure timing!)
+    float refineThresholdRmse = 0.008f; // P5 threshold (RMSE per channel)
+    float temporalThresholdRmse = 0.004f; // P9 temporal reuse threshold (~48 dB)
+    bool hasValidPrevBlocks = false;    // Set true after frame 0 in E8 Temporal mode
+};
+
 struct CodecParams {
     CompressionMode mode = CompressionMode::M1_BC7_HW;
     DecodeMethod decodeMethod = DecodeMethod::Direct; // Used for M6..M12
@@ -306,6 +358,9 @@ struct CodecParams {
     float adaptiveErrorThresholdRmse = 0.008f; // Target RMSE threshold (~42 dB)
     bool adaptiveLossyEmpty = false;           // Off = exact background/zero match (Spec 8.3)
     float adaptiveEmptyDensityThreshold = 0.005f;
+
+    // Encoder optimization switch (default E0 = original encoder untouched)
+    EncoderOptConfig encoderOpt{};
 };
 
 struct RenderParams {

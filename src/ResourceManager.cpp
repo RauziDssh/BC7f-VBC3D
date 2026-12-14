@@ -39,12 +39,17 @@ void ResourceManager::ReleaseAllResources() {
     ReleaseResource(m_decodedVolume);
     ReleaseResource(m_prevDecodedVolume);
     ReleaseResource(m_extendedBlockBuffer);
+    ReleaseResource(m_prevExtendedBlockBuffer);
+    ReleaseResource(m_optDiagBuffer);
+    if (m_optDiagReadback && m_memTracker) m_memTracker->UntrackResource("OptDiagReadback");
+    m_optDiagReadback.Reset();
 
     ReleaseResource(m_adaptiveBlockModes);
     ReleaseResource(m_adaptiveBlockSizes);
     ReleaseResource(m_adaptiveGroupSums);
     ReleaseResource(m_adaptiveMetadata);
     ReleaseResource(m_adaptivePayload);
+    ReleaseResource(m_adaptiveFitCache);
     ReleaseResource(m_adaptiveStatsBuffer);
     if (m_adaptiveStatsReadback && m_memTracker) m_memTracker->UntrackResource("AdaptiveStatsReadback");
     m_adaptiveStatsReadback.Reset();
@@ -283,6 +288,24 @@ bool ResourceManager::AllocateAllForConfig(const ResourceConfig& cfg, std::strin
                           extBytes + 4ULL, 0, true, outError)) {
             return false;
         }
+        if (cfg.enableEncoderOptBuffers) {
+            if (!CreateBuffer(m_prevExtendedBlockBuffer, bufName + "_Prev", ResourceCategory::CopyStagingScratch,
+                              extBytes + 4ULL, 0, true, outError)) {
+                return false;
+            }
+            const uint64_t numBlocks = (cfg.mode == CompressionMode::M8_ControlGrid_4_2 ||
+                                        cfg.mode == CompressionMode::M6_VBC3D_2Bit ||
+                                        cfg.mode == CompressionMode::M7_VBC3D_1Bit) ? blocks4 : blocks8;
+            const uint64_t diagBytes = std::max<uint64_t>(numBlocks * 8ULL, 64ULL);
+            if (!CreateBuffer(m_optDiagBuffer, "OptDiagBuffer", ResourceCategory::ProfilerAndOther,
+                              diagBytes, 0, true, outError)) {
+                return false;
+            }
+            if (!CreateReadbackBuffer(m_optDiagReadback, "OptDiagReadback", ResourceCategory::ProfilerAndOther,
+                                      diagBytes, outError)) {
+                return false;
+            }
+        }
     }
 
     // M12 Adaptive & Sparse VBC3D buffers
@@ -301,6 +324,10 @@ bool ResourceManager::AllocateAllForConfig(const ResourceConfig& cfg, std::strin
                           blocks8 * 8ULL, 8, true, outError)) return false;
         if (!CreateBuffer(m_adaptivePayload, "AdaptivePayloadBuffer", ResourceCategory::CompressedBlockBuffer,
                           maxPayloadBytes, 0, true, outError)) return false;
+        if (cfg.enableEncoderOptBuffers) {
+            if (!CreateBuffer(m_adaptiveFitCache, "AdaptiveFitCache", ResourceCategory::CopyStagingScratch,
+                              blocks8 * 72ULL, 0, true, outError)) return false;
+        }
         if (!CreateBuffer(m_adaptiveStatsBuffer, "AdaptiveStatsBuffer", ResourceCategory::ProfilerAndOther,
                           kAdaptiveStatsUints * sizeof(uint32_t), 0, true, outError)) return false;
         if (!CreateReadbackBuffer(m_adaptiveStatsReadback, "AdaptiveStatsReadback", ResourceCategory::ProfilerAndOther,

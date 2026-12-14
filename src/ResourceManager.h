@@ -51,6 +51,7 @@ struct ResourceConfig {
     bool enableQualityEval = true;
     bool enableTemporalError = false;
     bool enableSamplingBenchBuffers = false;
+    bool enableEncoderOptBuffers = false; // Allocates AdaptiveFitCache (E7), PrevExtendedBlockBuffer (E8), OptDiagBuffer (P1)
 };
 
 struct BC7CopyFootprintInfo {
@@ -91,6 +92,9 @@ public:
 
     // Extended fixed-length codec buffer (M6..M11, ByteAddressBuffer)
     GpuResource& ExtendedBlockBuffer() { return m_extendedBlockBuffer; }
+    GpuResource& PrevExtendedBlockBuffer() { return m_prevExtendedBlockBuffer; }
+    GpuResource& OptDiagBuffer() { return m_optDiagBuffer; }
+    ComPtr<ID3D12Resource>& OptDiagReadback() { return m_optDiagReadback; }
 
     // M12 Adaptive & Sparse GPU pipeline buffers
     GpuResource& AdaptiveBlockModes() { return m_adaptiveBlockModes; }
@@ -98,6 +102,7 @@ public:
     GpuResource& AdaptiveGroupSums() { return m_adaptiveGroupSums; }
     GpuResource& AdaptiveMetadata() { return m_adaptiveMetadata; }
     GpuResource& AdaptivePayload() { return m_adaptivePayload; }
+    GpuResource& AdaptiveFitCache() { return m_adaptiveFitCache; }
     GpuResource& AdaptiveStatsBuffer() { return m_adaptiveStatsBuffer; }
     ComPtr<ID3D12Resource>& AdaptiveStatsReadback() { return m_adaptiveStatsReadback; }
 
@@ -164,12 +169,16 @@ private:
     GpuResource m_prevDecodedVolume;
 
     GpuResource m_extendedBlockBuffer;
+    GpuResource m_prevExtendedBlockBuffer;
+    GpuResource m_optDiagBuffer;
+    ComPtr<ID3D12Resource> m_optDiagReadback;
 
     GpuResource m_adaptiveBlockModes;
     GpuResource m_adaptiveBlockSizes;
     GpuResource m_adaptiveGroupSums;
     GpuResource m_adaptiveMetadata;
     GpuResource m_adaptivePayload;
+    GpuResource m_adaptiveFitCache;
     GpuResource m_adaptiveStatsBuffer;
     ComPtr<ID3D12Resource> m_adaptiveStatsReadback;
 

@@ -29,17 +29,18 @@ static_assert(sizeof(AdaptiveConstants) == 80); // 20 DWORDs
 } // namespace
 
 void AdaptiveVBC3DCodec::Initialize(DX12Context* ctx) {
-    // Root signature covering all 6 SRVs (t0..t5) and 7 UAVs (u0..u6) cleanly via separate tables
-    D3D12_DESCRIPTOR_RANGE srvRanges[6]{};
-    for (UINT i = 0; i < 6; ++i) {
+    // Root signature covering SRVs t0..t5 (params 1..6), UAVs u0..u6 (params 7..13),
+    // plus E7 FitCache SRV t6 (param 14) and UAV u7 (param 15)
+    D3D12_DESCRIPTOR_RANGE srvRanges[7]{};
+    for (UINT i = 0; i < 7; ++i) {
         srvRanges[i] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, i, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
     }
-    D3D12_DESCRIPTOR_RANGE uavRanges[7]{};
-    for (UINT i = 0; i < 7; ++i) {
+    D3D12_DESCRIPTOR_RANGE uavRanges[8]{};
+    for (UINT i = 0; i < 8; ++i) {
         uavRanges[i] = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, i, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND };
     }
 
-    D3D12_ROOT_PARAMETER params[14]{};
+    D3D12_ROOT_PARAMETER params[16]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.Num32BitValues = 20;
@@ -57,6 +58,16 @@ void AdaptiveVBC3DCodec::Initialize(DX12Context* ctx) {
         params[7 + i].DescriptorTable.pDescriptorRanges = &uavRanges[i];
         params[7 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
+    // param 14 = t6 (InFitCache), param 15 = u7 (OutFitCache)
+    params[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[14].DescriptorTable.NumDescriptorRanges = 1;
+    params[14].DescriptorTable.pDescriptorRanges = &srvRanges[6];
+    params[14].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[15].DescriptorTable.NumDescriptorRanges = 1;
+    params[15].DescriptorTable.pDescriptorRanges = &uavRanges[7];
+    params[15].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
     rsDesc.NumParameters = _countof(params);
@@ -70,9 +81,13 @@ void AdaptiveVBC3DCodec::Initialize(DX12Context* ctx) {
     m_addGroupOffsetsPso = ctx->CreateComputePSO(m_rootSig.Get(), "AdaptiveAddGroupOffsets_CS.cso");
     m_packPso            = ctx->CreateComputePSO(m_rootSig.Get(), "AdaptivePack_CS.cso");
     m_decodePso          = ctx->CreateComputePSO(m_rootSig.Get(), "AdaptiveDecode_CS.cso");
+    m_classifyOptPso     = ctx->CreateComputePSO(m_rootSig.Get(), "AdaptiveClassifyOpt_CS.cso");
+    m_packOptPso         = ctx->CreateComputePSO(m_rootSig.Get(), "AdaptivePackOpt_CS.cso");
 }
 
 void AdaptiveVBC3DCodec::Shutdown() {
+    m_packOptPso.Reset();
+    m_classifyOptPso.Reset();
     m_decodePso.Reset();
     m_packPso.Reset();
     m_addGroupOffsetsPso.Reset();
@@ -120,11 +135,20 @@ void AdaptiveVBC3DCodec::Encode(
     cmd->Dispatch(1, 1, 1);
     resources.AdaptiveStatsBuffer().UavBarrier(cmd);
 
-    // Pass 1: Classify (t0 -> u0, u1, u5)
+    const bool useE7Opt = (params.encoderOpt.variant == EncoderVariant::E7_AdaptiveShared) &&
+                          resources.AdaptiveFitCache().IsValid();
+
+    // Pass 1: Classify (t0 -> u0, u1, u5 [, u7 FitCache for E7])
     resources.SourceVolume().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     resources.AdaptiveBlockModes().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     resources.AdaptiveBlockSizes().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    cmd->SetPipelineState(m_classifyPso.Get());
+    if (useE7Opt) {
+        resources.AdaptiveFitCache().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd->SetPipelineState(m_classifyOptPso.Get());
+        cmd->SetComputeRootDescriptorTable(15, resources.AdaptiveFitCache().uav.gpu);
+    } else {
+        cmd->SetPipelineState(m_classifyPso.Get());
+    }
     cmd->SetComputeRootDescriptorTable(1 + 0, resources.SourceVolume().srv.gpu);
     cmd->SetComputeRootDescriptorTable(7 + 0, resources.AdaptiveBlockModes().uav.gpu);
     cmd->SetComputeRootDescriptorTable(7 + 1, resources.AdaptiveBlockSizes().uav.gpu);
@@ -133,6 +157,9 @@ void AdaptiveVBC3DCodec::Encode(
     resources.AdaptiveBlockModes().UavBarrier(cmd);
     resources.AdaptiveBlockSizes().UavBarrier(cmd);
     resources.AdaptiveStatsBuffer().UavBarrier(cmd);
+    if (useE7Opt) {
+        resources.AdaptiveFitCache().UavBarrier(cmd);
+    }
 
     // Pass 2: Local 256-wide Prefix Sum (t1, t2 -> u2, u3)
     resources.AdaptiveBlockModes().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -164,10 +191,16 @@ void AdaptiveVBC3DCodec::Encode(
     cmd->Dispatch(numGroups, 1, 1);
     resources.AdaptiveMetadata().UavBarrier(cmd);
 
-    // Pass 5: Pack Variable-Length Payload (t0, t4 -> u4)
+    // Pass 5: Pack Variable-Length Payload (t0, t4 [, t6 FitCache for E7] -> u4)
     resources.AdaptiveMetadata().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     resources.AdaptivePayload().Transition(cmd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    cmd->SetPipelineState(m_packPso.Get());
+    if (useE7Opt) {
+        resources.AdaptiveFitCache().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmd->SetPipelineState(m_packOptPso.Get());
+        cmd->SetComputeRootDescriptorTable(14, resources.AdaptiveFitCache().srv.gpu);
+    } else {
+        cmd->SetPipelineState(m_packPso.Get());
+    }
     cmd->SetComputeRootDescriptorTable(1 + 0, resources.SourceVolume().srv.gpu);
     cmd->SetComputeRootDescriptorTable(1 + 4, resources.AdaptiveMetadata().srv.gpu);
     cmd->SetComputeRootDescriptorTable(7 + 4, resources.AdaptivePayload().uav.gpu);

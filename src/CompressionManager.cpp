@@ -88,8 +88,16 @@ void CompressionManager::Execute(
             break;
 
         case CompressionMode::M8_ControlGrid_4_2:
-            m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
-                             W, H, D, 4u, 2u, 16u, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            if (codecParams.encoderOpt.variant != EncoderVariant::E0_Current &&
+                resources.OptDiagBuffer().IsValid()) {
+                m_cgCodec.EncodeOpt(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                    &resources.PrevExtendedBlockBuffer(), &resources.OptDiagBuffer(),
+                                    W, H, D, 4u, 2u, 16u, codecParams.vbc3dAlphaWeight,
+                                    codecParams.encoderOpt, nullptr, profiler);
+            } else {
+                m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                 W, H, D, 4u, 2u, 16u, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            }
             if (swDecode) {
                 m_cgCodec.Decode(cmd, resources.ExtendedBlockBuffer(), resources.DecodedVolume(),
                                  W, H, D, 4u, 2u, 16u, profiler);
@@ -97,8 +105,16 @@ void CompressionManager::Execute(
             break;
 
         case CompressionMode::M9_ControlGrid_8_4:
-            m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
-                             W, H, D, 8u, 4u, 72u, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            if (codecParams.encoderOpt.variant != EncoderVariant::E0_Current &&
+                resources.OptDiagBuffer().IsValid()) {
+                m_cgCodec.EncodeOpt(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                    &resources.PrevExtendedBlockBuffer(), &resources.OptDiagBuffer(),
+                                    W, H, D, 8u, 4u, 72u, codecParams.vbc3dAlphaWeight,
+                                    codecParams.encoderOpt, nullptr, profiler);
+            } else {
+                m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                 W, H, D, 8u, 4u, 72u, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            }
             if (swDecode) {
                 m_cgCodec.Decode(cmd, resources.ExtendedBlockBuffer(), resources.DecodedVolume(),
                                  W, H, D, 8u, 4u, 72u, profiler);
@@ -108,8 +124,16 @@ void CompressionManager::Execute(
         case CompressionMode::M10_ControlGrid_8_3:
         {
             const uint32_t stride = (codecParams.m10Packing == M10PackingMode::Tight35Byte) ? 35u : 36u;
-            m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
-                             W, H, D, 8u, 3u, stride, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            if (codecParams.encoderOpt.variant != EncoderVariant::E0_Current &&
+                resources.OptDiagBuffer().IsValid()) {
+                m_cgCodec.EncodeOpt(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                    &resources.PrevExtendedBlockBuffer(), &resources.OptDiagBuffer(),
+                                    W, H, D, 8u, 3u, stride, codecParams.vbc3dAlphaWeight,
+                                    codecParams.encoderOpt, nullptr, profiler);
+            } else {
+                m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                 W, H, D, 8u, 3u, stride, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            }
             if (swDecode) {
                 m_cgCodec.Decode(cmd, resources.ExtendedBlockBuffer(), resources.DecodedVolume(),
                                  W, H, D, 8u, 3u, stride, profiler);
@@ -118,8 +142,16 @@ void CompressionManager::Execute(
         }
 
         case CompressionMode::M11_ControlGrid_8_2:
-            m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
-                             W, H, D, 8u, 2u, 16u, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            if (codecParams.encoderOpt.variant != EncoderVariant::E0_Current &&
+                resources.OptDiagBuffer().IsValid()) {
+                m_cgCodec.EncodeOpt(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                    &resources.PrevExtendedBlockBuffer(), &resources.OptDiagBuffer(),
+                                    W, H, D, 8u, 2u, 16u, codecParams.vbc3dAlphaWeight,
+                                    codecParams.encoderOpt, nullptr, profiler);
+            } else {
+                m_cgCodec.Encode(cmd, resources.SourceVolume(), resources.ExtendedBlockBuffer(),
+                                 W, H, D, 8u, 2u, 16u, codecParams.cgFitting, codecParams.vbc3dAlphaWeight, profiler);
+            }
             if (swDecode) {
                 m_cgCodec.Decode(cmd, resources.ExtendedBlockBuffer(), resources.DecodedVolume(),
                                  W, H, D, 8u, 2u, 16u, profiler);

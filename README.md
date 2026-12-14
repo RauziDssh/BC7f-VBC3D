@@ -7,9 +7,9 @@ An experimental GPU-based volume compression framework inspired by Richard Geldr
 ![BC7f-VBC3D Overview](docs/images/showcase_method_overview.png)
 
 > **TL;DR (256³ RGBA8 = 64.0 MiB, NVIDIA GeForce RTX 5070 Ti)**
-> - **128:1 Fixed-Rate (`M11 CG 8³/2³`)**: **0.50 MiB**, **0.38 ms** GPU encode, **1.19 ms** total GPU frame (**839 FPS**), **55.0 dB** PSNR (outperforming 4:1 BC7's 54.0 dB at 1/32 the footprint).
-> - **16:1 Fixed-Rate (`M8 CG 4³/2³`)**: **4.00 MiB**, **59.9 dB** PSNR (**+1.8 dB** over ASTC 3D 4×4×4 and **+5.0 dB** over ZFP CUDA RGBA 2 bpp, while encoding **156× faster** than ASTC 3D CPU).
-> - **145.7:1 Effective Adaptive (`M12 Adaptive 8³`)**: **0.44 MiB** (including 256 KiB metadata), **0.43 ms** GPU encode, **0 CPU readback** via GPU Blelloch Prefix Sum, continuously tunable from **45 dB (170:1)** to **63.6 dB (8.0:1)**.
+> - **128:1 Fixed-Rate (`M11 CG 8³/2³`)**: **0.50 MiB**, **0.096 ms** optimized GPU encode (**696.9 GB/s**, **4.03×** faster than E0's 0.387 ms), **54.8–55.0 dB** PSNR (outperforming 4:1 BC7's 54.0 dB at 1/32 the footprint).
+> - **16:1 Fixed-Rate (`M8 CG 4³/2³`)**: **4.00 MiB**, **0.055 ms** optimized GPU encode (**22.7×** faster than E0's 1.250 ms; **0.726 ms / 739 GB/s** at `512³`), **59.3–59.9 dB** PSNR (**+1.8 dB** over ASTC 3D 4×4×4 and **+5.0 dB** over ZFP CUDA RGBA 2 bpp).
+> - **146:1 Effective Adaptive (`M12 Adaptive 8³`)**: **0.44 MiB** (including 256 KiB metadata), **0.229 ms** optimized GPU encode (**1.91×** faster via shared P1 evaluation + `FitCache`), **0 CPU readback** via GPU Blelloch Prefix Sum, continuously tunable from **45 dB (170:1)** to **63.6 dB (8.0:1)**.
 
 ---
 
@@ -18,7 +18,7 @@ An experimental GPU-based volume compression framework inspired by Richard Geldr
 - **100% GPU-Resident Real-Time Pipeline**: Dynamic volume generation, analytical encoding, variable-length packing, decoding, raymarching, and quality evaluation all execute in VRAM with **zero CPU readback**.
 - **Up to 128:1 Fixed-Rate Compression**: 3D Control Grid codecs (`M8`–`M11`) compress 4³ and 8³ RGBA8 blocks down to **16–72 bytes/block** (0.25–2.0 bpp).
 - **Up to 145:1+ Effective Adaptive Compression**: `M12 Adaptive & Sparse 8³` dynamically chooses among 7 per-block representations (0 B Empty → 4 B Constant → 16/35/72 B Control Grids → 256 B Subdivided VBC3D → 2048 B Raw) with GPU Blelloch Prefix Sum compaction.
-- **Analytical Encoding with Separable 1D Least Squares**: 64-thread cooperative block PCA + precomputed Kronecker-separable 1D least-squares projection ($P_z \otimes P_y \otimes P_x$) + $O(B)$ residual refinement after quantization.
+- **Analytical Encoding with Zero-Gram Projected PCA & Separable Least Squares**: Single-pass Kronecker-separable projection ($H = W^T X$, $Y^* = G^{-1}H$), zero-Gram-multiply projected weighted PCA ($C = Y_c^{*T} H_c$), exact orthogonal analytical reconstruction error ($E(Y_q) = E_{\min} + \langle \Delta Y, G\Delta Y\rangle_w$), and 1-thread-per-block / wave-specialized GPU kernels achieving up to **697–739 GB/s** encode throughput.
 - **Random-Access Direct Rendering & SW-to-HW Decoding**: Toggle seamlessly between **Direct Decode** (zero expansion buffer, raymarching straight from compressed blocks) and **SW Decode → Hardware `Texture3D`** (leveraging GPU TMU trilinear filtering).
 - **Direct3D 12 / HLSL Shader Model 6.6 Implementation**: Interactive Dear ImGui lab with live side-by-side / split / difference heatmap / slice views, GPU timestamp profiler, VRAM accounting, and Rate-Distortion charts.
 - **Reproducible Comparative Benchmarks**: Head-to-head evaluation against **Analytical BC7 (HW & SW)**, **ZFP CUDA**, **NanoVDB (CUDA)**, and **ASTC 3D (AVX2)** on identical 256³ volumes and raymarching parameters.
@@ -143,7 +143,31 @@ At **`2048 × 2048 × 2048`** (`8.59 billion voxels`, **`32.0 GiB`** uncompresse
 
 \*`M12` uses `64.0 MiB` payload + `128.0 MiB` Block Offset Table (`192.0 MiB` total, **99.4% VRAM reduction** vs `32.0 GiB`). Run with `.\build\RealtimeVolumeCompression.exe --benchmark-2048 --no-debug-layer`.
 
-### 4. Visual Benchmark Charts
+### 4. GPU Encoder Optimization (`E0`–`E10` / `P1`–`P11`)
+
+Preserving 100% bitstream/decoder compatibility and keeping the original encoder unmodified as **`E0`**, we implemented and A/B-benchmarked 11 optimization techniques (`P1`–`P11`, documented in [BC7f-VBC3D_Encoder_Optimization.md](BC7f-VBC3D_Encoder_Optimization.md)) across `128³` / `256³` / `512³` on RTX 5070 Ti (`120` warmup / `600` measure frames, Debug Layer OFF for timing, verified **0 D3D12 Debug Layer errors** and **8/8 exact P1 analytical-vs-full-voxel SSE passes**):
+
+| Mode | E0 Baseline (`256³`) | **Optimized `E6`/`E7` (`256³`)** | Speedup (`256³`) | Throughput (`256³`) | **`512³` (512 MiB) E0 → Opt** | `512³` Throughput | RGBA PSNR (vs E0) | Render Img PSNR (vs E0) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **M8 CG 4³/2³** (16:1) | 1.250 ms | **0.055 ms** *(1TPB)* | **22.7×** | 1,212 GB/s *(L2)* | 10.560 → **0.726 ms** (**14.5×**) | **739.4 GB/s** | 59.34 dB (+0.00) | 84.99 dB (+0.81) |
+| **M11 CG 8³/2³** (128:1) | 0.387 ms | **0.096 ms** *(1TPB)* / **0.181 ms** *(32T)* | **4.03×** / 2.14× | **696.9** / 370.5 GB/s | 3.209 → **1.507 ms** *(32T)* | 356.2 GB/s | **54.78 dB (+0.08)** | **77.59 dB (+0.90)** |
+| **M10 CG 8³/3³** (35B, 58.5:1) | 0.496 ms | **0.197 ms** *(32T + WordPack)* | **2.52×** | 340.9 GB/s | 4.144 → **1.648 ms** (**2.51×**) | 325.8 GB/s | 55.58 dB (-0.01) | 78.93 dB (+0.22) |
+| **M9 CG 8³/4³** (28.4:1) | 0.443 ms | **0.221 ms** *(64T Wave)* | **2.00×** | 303.1 GB/s | 3.546 → **1.908 ms** (**1.86×**) | 281.4 GB/s | 55.70 dB (+0.00) | 79.26 dB (+0.15) |
+| **M12 Adaptive 8³** (146.4:1) | 0.437 ms | **0.229 ms** *(E7 32T + FitCache)* | **1.91×** | 292.6 GB/s | 3.487 → **1.689 ms** (**2.06×**) | 317.8 GB/s | **51.92 dB (+0.04)** | **73.10 dB (+0.41)** |
+
+**Ablation Summary (`E0`–`E10`, adoption criterion: `≤ 0.2 dB` PSNR loss):**
+- **Adopted (`E1`–`E3`, `E5`, `E6`, `E7`)**:
+  - **P1/P2/P3 (Zero-Gram Projected PCA + Fitting Fusion + Orthogonal P1 Error)**: Using $W\mathbf{1}=\mathbf{1}$ and $G Y^* = H$, computes exact weighted covariance $C = (Y^*-\mathbf{1}\mu^T)^T(H-h^{\text{sum}}\mu^T)$ with **zero Gram multiplies** in a single voxel scan (`gs_t[512]` eliminated), matching or improving PSNR (`+0.08 dB` on M11 Smoke, `+0.58 dB` on Checkerboard).
+  - **P6 (1-Thread-Per-Block for `G=2` & 32T 1-Wave for `M10`)**: Eliminating 31 barriers, groupshared memory, and idle warp lanes during Lane-0 PCA boosted `M8` by **22.7×** (`0.055 ms`) and `M11` by **4.03×** (`0.096 ms`, 78% of RTX 5070 Ti's 896 GB/s theoretical DRAM bandwidth). Packing `M10` Tight 35B into 7 direct stores + 2 boundary atomics (down from 58 byte atomics) removed tight-packing overhead.
+  - **P8 (`E7` M12 Shared Evaluation + `FitCache`)**: 32T 1-wave zero-spill classification finishes ~95% of blocks (Empty/Constant/CG 2³) with **0 barriers**, caching fitted payloads (`2.25 MiB` @ `256³`) so `AdaptivePackOptCS` copies directly from L2 without re-reading `SourceVolume` or re-running PCA/LS.
+- **Optional / Not Adopted by Default (with measured trade-offs)**:
+  - **P4 (`E4_Density` / `E4_MinMax`)**: `E4_Density` boosts Density PSNR (`+0.56` to `+1.28 dB`) and Render Image PSNR (`+1.5 dB` on M9/M10), but drops RGBA PSNR by `0.32–0.36 dB` → *optional mode*.
+  - **P7 (`E6_FP16`, `-enable-16bit-types`)**: Preserves PSNR (`±0.01 dB`), but FP16↔FP32 conversion overhead around FP32 accumulation made it slightly slower (`+0.006` to `+0.020 ms`) → *not adopted as default*.
+  - **P9 (`E8_Temporal`)**: Achieves `91.8%`–`96.4%` block reuse, but because `E6` is already memory-bandwidth-bound, loading `PrevOutputBlocks` adds slight overhead (`+0.006 ms`) while dropping PSNR (`-1.3` to `-3.5 dB`) → *not adopted for E6*.
+  - **P10 (`E9` CUDA Tensor Core WMMA, `external_bench/TensorCoreBench.cu`)**: Pure `FP16→FP32` WMMA GEMM runs in `0.193 ms` (M11) / `0.257 ms` (M9) (`MaxAbsErr = 2.0e-4`), **but** `RGBA8 → FP16` layout formatting takes `1.591 ms` + `136–160 MiB` extra VRAM (`1.79–1.84 ms` total before D3D12-CUDA interop sync) → *not adopted* (`E6` HLSL is **8×–18× faster** end-to-end).
+  - **P11 (`E10_FusedGen`, Generate + Encode Fusion)**: Eliminates the `64 MiB` intermediate `SourceVolume` write+read completely with identical PSNR, speeding up combined `Gen + Enc` by **1.14×–1.17×** over separate `E6` on M9/M10 (`0.663 ms` vs `0.773 ms` on M10; **1.30×–2.89×** vs `E0`) → *optional procedural pipeline mode*.
+
+### 5. Visual Benchmark Charts
 
 #### Fixed Compression Ratio (4 / 8 / 16 / 32 / 64 / 128:1)
 | SW Decode Only (`Encode + Copy + Decode` vs `PSNR`) | All Methods incl. HW & Direct (`Encode + Copy + Decode + Render` vs `PSNR`) |
@@ -220,11 +244,17 @@ ctest --test-dir build --output-on-failure
 # Sweep M12 Adaptive at a specific target RMSE threshold (e.g. 0.0022 -> ~61 dB)
 .\build\RealtimeVolumeCompression.exe --headless-benchmark --only-m12 --both-sw-direct --res 256 --adaptive-rmse 0.0022
 
+# Run full GPU encoder optimization benchmark (P1 verification + E0-E8/E10 progression, thread sweep, multi-pattern, 128^3-512^3)
+.\build\RealtimeVolumeCompression.exe --benchmark-opt --no-debug-layer --warmup 120 --measure 600
+
+# Run extreme-scale 2048^3 (32 GiB) streaming GPU benchmark
+.\build\RealtimeVolumeCompression.exe --benchmark-2048 --no-debug-layer
+
 # Capture real D3D12 showcase renders (Animated Smoke, Vortex, Metaballs)
 .\build\RealtimeVolumeCompression.exe --capture-showcase showcase_raw --res 256
 ```
 
-### 4. Build & Run External Comparison Benchmark (ZFP CUDA / NanoVDB / ASTC 3D)
+### 4. Build & Run External Comparison Benchmark (ZFP CUDA / NanoVDB / ASTC 3D / CUDA Tensor Core E9)
 
 ```powershell
 # Fetch external libraries (if not already present)
@@ -233,13 +263,16 @@ git clone --depth 1 https://github.com/ARM-software/astc-encoder.git external/as
 git clone --depth 1 --filter=blob:none --sparse https://github.com/AcademySoftwareFoundation/openvdb.git external/openvdb
 git -C external/openvdb sparse-checkout set nanovdb
 
-# Build & run ExternalBenchmark (requires CUDA Toolkit)
+# Build & run ExternalBenchmark and TensorCoreBench (requires CUDA Toolkit)
 cmake -S external_bench -B build_extbench/app -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build_extbench/app
 
 # Run on Animated Smoke (pattern 0) and Moving Spheres (pattern 1)
 .\build_extbench\app\ExternalBenchmark.exe --res 256 --pattern 0 --output benchmark_results
 .\build_extbench\app\ExternalBenchmark.exe --res 256 --pattern 1 --output benchmark_results
+
+# Run E9 (P10) CUDA Tensor Core WMMA projection experiment
+.\build_extbench\app\TensorCoreBench.exe
 ```
 
 ---
@@ -268,12 +301,16 @@ cmake --build build_extbench/app
 │   ├── BC7AnalyticalEncode.hlsl       # Analytical BC7 Mode 6 encoder
 │   ├── VBC3DEncode.hlsl               # 4^3 PCA + 3-bit VBC3D encoder
 │   ├── VBC3DExtCommon.hlsli           # Bit layouts, 35B BAB helpers, 1D LS pseudo-inverses
-│   ├── ControlGridEncode.hlsl         # 64-thread PCA + separable 1D LS + residual refine
-│   ├── AdaptiveVBC3D.hlsl             # 7-mode classify, GPU Blelloch Prefix Sum, pack, decode
+│   ├── VBC3DOptCommon.hlsli           # Precomputed Gram/G^-1, P1 error, zero-Gram PCA, refit
+│   ├── ControlGridEncode.hlsl         # E0 baseline Control Grid encoder (preserved untouched)
+│   ├── ControlGridEncodeOpt.hlsl      # E1-E6, E8 Temporal, E10 Fused Gen+Encode kernels
+│   ├── AdaptiveVBC3D.hlsl             # E0 M12 classify, Blelloch Prefix Sum, pack, decode
+│   ├── AdaptiveVBC3DOpt.hlsl          # E7 M12 32T 1-wave shared evaluation & FitCache packer
 │   ├── VolumeSampling.hlsli           # Unified sampling permutations (SAMPLE_MODE 0..10)
 │   └── VolumeRaymarch.hlsl            # Emission-absorption raymarcher
 ├── tests/                             # Automated CTest GPU & unit validation suite
-├── external_bench/                    # Standalone CUDA/AVX2 benchmark (ZFP, NanoVDB, ASTC 3D)
+├── external_bench/                    # Standalone CUDA/AVX2 benchmarks (ZFP, NanoVDB, ASTC 3D, TensorCoreBench)
+├── BC7f-VBC3D_Encoder_Optimization.md # GPU encoder optimization plan & specification (P1-P11)
 ├── scripts/                           # Python chart & showcase poster generators
 ├── docs/images/                       # Showcase & benchmark PNG figures
 └── external/                          # Submodules (Dear ImGui, BC7AnalyticalEncoder)

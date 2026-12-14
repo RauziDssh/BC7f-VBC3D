@@ -75,7 +75,11 @@ function(add_hlsl_shader SOURCE_FILE ENTRY_POINT TARGET_PROFILE OUTPUT_NAME)
     set(OUT_PATH "${SHADER_OUT_DIR}/${OUTPUT_NAME}.cso")
     set(DEFINE_ARGS "")
     foreach(DEF ${EXTRA_DEFINES})
-        list(APPEND DEFINE_ARGS "-D" "${DEF}")
+        if("${DEF}" STREQUAL "-enable-16bit-types")
+            list(APPEND DEFINE_ARGS "-enable-16bit-types")
+        else()
+            list(APPEND DEFINE_ARGS "-D" "${DEF}")
+        endif()
     endforeach()
 
     add_custom_command(
@@ -94,6 +98,8 @@ function(add_hlsl_shader SOURCE_FILE ENTRY_POINT TARGET_PROFILE OUTPUT_NAME)
             "${SHADER_SRC_DIR}/BC7Tables.hlsli"
             "${SHADER_SRC_DIR}/VBC3DCommon.hlsli"
             "${SHADER_SRC_DIR}/VBC3DExtCommon.hlsli"
+            "${SHADER_SRC_DIR}/VBC3DOptCommon.hlsli"
+            "${SHADER_SRC_DIR}/VolumeGenerateCommon.hlsli"
             "${SHADER_SRC_DIR}/VolumeSampling.hlsli"
         COMMENT "Compiling HLSL ${SOURCE_FILE} (${ENTRY_POINT} -> ${OUTPUT_NAME}.cso)"
         VERBATIM
@@ -119,11 +125,48 @@ add_hlsl_shader(VBC3DDecode.hlsl DecodeVBC3DCS cs_6_6 VBC3DDecode_CS)
 add_hlsl_shader(VBC3DLowBitEncode.hlsl EncodeLowBitVBC3DCS cs_6_6 VBC3DLowBitEncode_CS)
 add_hlsl_shader(VBC3DLowBitDecode.hlsl DecodeLowBitVBC3DCS cs_6_6 VBC3DLowBitDecode_CS)
 
-# Control Grid encoder & decoder (M8/M9/M10/M11)
+# Control Grid encoder & decoder (M8/M9/M10/M11) — E0 preserved untouched
 add_hlsl_shader(ControlGridEncode.hlsl EncodeControlGridCS cs_6_6 ControlGridEncode_CS)
 add_hlsl_shader(ControlGridDecode.hlsl DecodeControlGridCS cs_6_6 ControlGridDecode_CS)
 
-# Adaptive & Sparse VBC3D GPU pipeline (M12)
+# Control Grid Optimized Encoders (E1-E6, E8 Temporal, E10 Fused Generate+Encode)
+# General A/B variants (tree/wave/P1-diag/E2-isolation)
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOpt_4_2_64_CS  "OPT_B=4" "OPT_G=2" "OPT_THREADS=64" "OPT_FP16=0" "OPT_FAST_ONLY=0")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOpt_8_2_64_CS  "OPT_B=8" "OPT_G=2" "OPT_THREADS=64" "OPT_FP16=0" "OPT_FAST_ONLY=0")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOpt_8_3_64_CS  "OPT_B=8" "OPT_G=3" "OPT_THREADS=64" "OPT_FP16=0" "OPT_FAST_ONLY=0")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOpt_8_4_64_CS  "OPT_B=8" "OPT_G=4" "OPT_THREADS=64" "OPT_FP16=0" "OPT_FAST_ONLY=0")
+
+# Fast Wave-only specialized permutations (thread count sweep 1TPB/32/64/128/256 + native FP16)
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_4_2_1TPB_CS       "OPT_B=4" "OPT_G=2" "OPT_M8_1TPB=1" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_4_2_1TPB_FP16_CS  "OPT_B=4" "OPT_G=2" "OPT_M8_1TPB=1" "OPT_FP16=1" "OPT_FAST_ONLY=1" "-enable-16bit-types")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_4_2_32_CS         "OPT_B=4" "OPT_G=2" "OPT_THREADS=32"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_4_2_64_CS         "OPT_B=4" "OPT_G=2" "OPT_THREADS=64"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_2_1TPB_CS       "OPT_B=8" "OPT_G=2" "OPT_M8_1TPB=1"   "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_2_32_CS         "OPT_B=8" "OPT_G=2" "OPT_THREADS=32"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_2_64_CS         "OPT_B=8" "OPT_G=2" "OPT_THREADS=64"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_2_128_CS        "OPT_B=8" "OPT_G=2" "OPT_THREADS=128" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_2_256_CS        "OPT_B=8" "OPT_G=2" "OPT_THREADS=256" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_2_32_FP16_CS    "OPT_B=8" "OPT_G=2" "OPT_THREADS=32"  "OPT_FP16=1" "OPT_FAST_ONLY=1" "-enable-16bit-types")
+
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_3_32_CS         "OPT_B=8" "OPT_G=3" "OPT_THREADS=32"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_3_64_CS         "OPT_B=8" "OPT_G=3" "OPT_THREADS=64"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_3_128_CS        "OPT_B=8" "OPT_G=3" "OPT_THREADS=128" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_3_256_CS        "OPT_B=8" "OPT_G=3" "OPT_THREADS=256" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_3_32_FP16_CS    "OPT_B=8" "OPT_G=3" "OPT_THREADS=32"  "OPT_FP16=1" "OPT_FAST_ONLY=1" "-enable-16bit-types")
+
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_4_64_CS         "OPT_B=8" "OPT_G=4" "OPT_THREADS=64"  "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_4_128_CS        "OPT_B=8" "OPT_G=4" "OPT_THREADS=128" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_4_256_CS        "OPT_B=8" "OPT_G=4" "OPT_THREADS=256" "OPT_FP16=0" "OPT_FAST_ONLY=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFast_8_4_64_FP16_CS    "OPT_B=8" "OPT_G=4" "OPT_THREADS=64"  "OPT_FP16=1" "OPT_FAST_ONLY=1" "-enable-16bit-types")
+
+# E10: Fused Procedural Generate + Encode
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFused_4_2_1TPB_CS      "OPT_B=4" "OPT_G=2" "OPT_M8_1TPB=1"   "OPT_FP16=0" "OPT_FAST_ONLY=1" "OPT_FUSED_GEN=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFused_8_2_32_CS        "OPT_B=8" "OPT_G=2" "OPT_THREADS=32"  "OPT_FP16=0" "OPT_FAST_ONLY=1" "OPT_FUSED_GEN=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFused_8_3_32_CS        "OPT_B=8" "OPT_G=3" "OPT_THREADS=32"  "OPT_FP16=0" "OPT_FAST_ONLY=1" "OPT_FUSED_GEN=1")
+add_hlsl_shader(ControlGridEncodeOpt.hlsl EncodeControlGridOptCS cs_6_6 CGOptFused_8_4_64_CS        "OPT_B=8" "OPT_G=4" "OPT_THREADS=64"  "OPT_FP16=0" "OPT_FAST_ONLY=1" "OPT_FUSED_GEN=1")
+
+# Adaptive & Sparse VBC3D GPU pipeline (M12) — E0 untouched + E7 optimized passes
 add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptiveClearStatsCS      cs_6_6 AdaptiveClearStats_CS)
 add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptiveClassifyCS        cs_6_6 AdaptiveClassify_CS)
 add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptiveScanGroupsCS      cs_6_6 AdaptiveScanGroups_CS)
@@ -131,6 +174,8 @@ add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptiveScanGroupSumsCS   cs_6_6 AdaptiveScan
 add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptiveAddGroupOffsetsCS cs_6_6 AdaptiveAddGroupOffsets_CS)
 add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptivePackCS            cs_6_6 AdaptivePack_CS)
 add_hlsl_shader(AdaptiveVBC3D.hlsl AdaptiveDecodeCS          cs_6_6 AdaptiveDecode_CS)
+add_hlsl_shader(AdaptiveVBC3DOpt.hlsl AdaptiveClassifyOptCS  cs_6_6 AdaptiveClassifyOpt_CS)
+add_hlsl_shader(AdaptiveVBC3DOpt.hlsl AdaptivePackOptCS      cs_6_6 AdaptivePackOpt_CS)
 
 # Clear debug counters helper
 add_hlsl_shader(VolumeRaymarch.hlsl ClearDirectCountersCS cs_6_6 ClearDirectCounters_CS "SAMPLE_MODE=0")

@@ -27,6 +27,7 @@ struct LaunchOptions {
     float adaptiveRmseOverride = -1.0f;
     std::string captureShowcaseDir;
     bool benchmark2048 = false;
+    bool benchmarkOpt = false;
 };
 
 class Application {
@@ -41,6 +42,7 @@ private:
     void ShutdownEngine();
     void ApplyCurrentResourceConfig();
     void RenderOneInteractiveFrame(float dt);
+    int RunEncoderOptBenchmark(const LaunchOptions& opts);
 
     HWND m_hwnd = nullptr;
     bool m_running = false;

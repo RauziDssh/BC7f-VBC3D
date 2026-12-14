@@ -30,6 +30,8 @@ int main(int argc, char** argv) {
             opts.captureShowcaseDir = argv[++i];
         } else if (std::strcmp(argv[i], "--benchmark-2048") == 0) {
             opts.benchmark2048 = true;
+        } else if (std::strcmp(argv[i], "--benchmark-opt") == 0) {
+            opts.benchmarkOpt = true;
         }
     }
 
@@ -38,7 +40,7 @@ int main(int argc, char** argv) {
         return app.Run(GetModuleHandleW(nullptr), opts);
     } catch (const std::exception& e) {
         std::cerr << "Fatal exception: " << e.what() << "\n";
-        if (!opts.headlessSmoke && !opts.headlessBenchmark) {
+        if (!opts.headlessSmoke && !opts.headlessBenchmark && !opts.benchmarkOpt && !opts.benchmark2048) {
             MessageBoxA(nullptr, e.what(), "RealtimeVolumeCompression Error", MB_OK | MB_ICONERROR);
         }
         return 1;

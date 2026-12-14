@@ -102,3 +102,14 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr --extended-lambda -Xcompiler=/EHsc -Xcompiler=/wd4324 -Xcompiler=/wd4244 -Xcompiler=/wd4267 -Xcompiler=/wd4819>
     )
 endif()
+
+# ---------------------------------------------------------------------------
+# 5. E9 (P10) CUDA Tensor Core (WMMA) Projection Experiment
+# ---------------------------------------------------------------------------
+add_executable(TensorCoreBench TensorCoreBench.cu)
+target_link_libraries(TensorCoreBench PRIVATE CUDA::cudart)
+if(MSVC)
+    target_compile_options(TensorCoreBench PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Xcompiler=/EHsc>
+    )
+endif()
