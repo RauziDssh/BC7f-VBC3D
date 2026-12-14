@@ -23,3 +23,8 @@ benchmark_results/charts/
 external/astc-encoder/
 external/openvdb/
 external/zfp/
+
+# Local specification / instruction notes (untracked)
+RealtimeVolumeCompression_Spec.md
+追加指示.md
+BC7f-VBC3D_Encoder_Optimization.md

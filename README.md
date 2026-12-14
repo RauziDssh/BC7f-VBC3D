@@ -145,7 +145,7 @@ At **`2048 × 2048 × 2048`** (`8.59 billion voxels`, **`32.0 GiB`** uncompresse
 
 ### 4. GPU Encoder Optimization (`E0`–`E10` / `P1`–`P11`)
 
-Preserving 100% bitstream/decoder compatibility and keeping the original encoder unmodified as **`E0`**, we implemented and A/B-benchmarked 11 optimization techniques (`P1`–`P11`, documented in [BC7f-VBC3D_Encoder_Optimization.md](BC7f-VBC3D_Encoder_Optimization.md)) across `128³` / `256³` / `512³` on RTX 5070 Ti (`120` warmup / `600` measure frames, Debug Layer OFF for timing, verified **0 D3D12 Debug Layer errors** and **8/8 exact P1 analytical-vs-full-voxel SSE passes**):
+Preserving 100% bitstream/decoder compatibility and keeping the original encoder unmodified as **`E0`**, we implemented and A/B-benchmarked 11 optimization techniques (`P1`–`P11`) across `128³` / `256³` / `512³` on RTX 5070 Ti (`120` warmup / `600` measure frames, Debug Layer OFF for timing, verified **0 D3D12 Debug Layer errors** and **8/8 exact P1 analytical-vs-full-voxel SSE passes**):
 
 | Mode | E0 Baseline (`256³`) | **Optimized `E6`/`E7` (`256³`)** | Speedup (`256³`) | Throughput (`256³`) | **`512³` (512 MiB) E0 → Opt** | `512³` Throughput | RGBA PSNR (vs E0) | Render Img PSNR (vs E0) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -310,7 +310,6 @@ cmake --build build_extbench/app
 │   └── VolumeRaymarch.hlsl            # Emission-absorption raymarcher
 ├── tests/                             # Automated CTest GPU & unit validation suite
 ├── external_bench/                    # Standalone CUDA/AVX2 benchmarks (ZFP, NanoVDB, ASTC 3D, TensorCoreBench)
-├── BC7f-VBC3D_Encoder_Optimization.md # GPU encoder optimization plan & specification (P1-P11)
 ├── scripts/                           # Python chart & showcase poster generators
 ├── docs/images/                       # Showcase & benchmark PNG figures
 └── external/                          # Submodules (Dear ImGui, BC7AnalyticalEncoder)
