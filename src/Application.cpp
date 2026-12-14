@@ -234,7 +234,7 @@ void Application::RenderOneInteractiveFrame(float dt) {
 }
 
 int Application::Run(HINSTANCE hInstance, const LaunchOptions& opts) {
-    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty() || opts.benchmark2048 || opts.benchmarkOpt) return RunHeadless(opts);
+    if (opts.headlessSmoke || opts.headlessBenchmark || !opts.captureShowcaseDir.empty() || opts.benchmark2048 || opts.benchmarkOpt || !opts.rawVolumePath.empty()) return RunHeadless(opts);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -881,6 +881,11 @@ int Application::RunHeadless(const LaunchOptions& opts) {
         if (optRc != 0) exitCode = optRc;
     }
 
+    if (!opts.rawVolumePath.empty()) {
+        const int rawRc = RunRawVolumeBenchmark(opts);
+        if (rawRc != 0) exitCode = rawRc;
+    }
+
     const uint64_t dbgErrs = m_ctx.GetDebugErrorCount();
     if (dbgErrs > 0) {
         std::cerr << "D3D12 Debug Layer reported " << dbgErrs << " error(s):\n";
@@ -1466,6 +1471,286 @@ int Application::RunEncoderOptBenchmark(const LaunchOptions& opts) {
 
     csv.close();
     std::cout << "\nSaved full Encoder Optimization CSV to: " << csvPath << "\n";
+    return 0;
+}
+
+int Application::RunRawVolumeBenchmark(const LaunchOptions& opts) {
+    const auto& env = m_ctx.GetEnvironmentInfo();
+    const uint32_t res = opts.initialResolution > 0 ? opts.initialResolution : 256u;
+    const uint32_t warmupFrames  = opts.benchWarmup > 0 ? opts.benchWarmup : 60u;
+    const uint32_t measureFrames = opts.benchMeasure > 0 ? opts.benchMeasure : 300u;
+    const uint64_t origBytes = static_cast<uint64_t>(res) * res * res * 4ULL;
+
+    std::ifstream ifs(opts.rawVolumePath, std::ios::binary);
+    if (!ifs) {
+        std::cerr << "Failed to open raw volume: " << opts.rawVolumePath << "\n";
+        return 1;
+    }
+    std::vector<uint8_t> rawVol(origBytes);
+    ifs.read(reinterpret_cast<char*>(rawVol.data()), static_cast<std::streamsize>(origBytes));
+    if (static_cast<uint64_t>(ifs.gcount()) != origBytes) {
+        std::cerr << "Short read on raw volume: " << opts.rawVolumePath << "\n";
+        return 1;
+    }
+
+    std::filesystem::create_directories(opts.rawDumpDir);
+    std::string outDir = "benchmark_results";
+#ifdef RVC_BENCHMARK_DIR
+    outDir = RVC_BENCHMARK_DIR;
+#endif
+    std::filesystem::create_directories(outDir);
+    const std::string csvPath = outDir + "/opendatas_bc7f_" + opts.rawDatasetName + ".csv";
+    std::ofstream csv(csvPath);
+    csv << "Dataset,Mode,EncoderID,Resolution,CompressedBytes,EffectiveRatio,ReductionPct,"
+        << "EncMeanMs,EncMedianMs,EncP95Ms,DecMeanMs,RenMeanMs,EncThroughputGBs,"
+        << "RgbaPSNR,DensityPSNR,NonEmptyPSNR,RenderImagePSNR,RMSE\n";
+
+    std::cout << "\n================================================================================\n";
+    std::cout << "BC7f-VBC3D Real OpenVDB Benchmark: " << opts.rawDatasetName << " (" << res << "^3 RGBA8)\n";
+    std::cout << "GPU: " << env.gpuName << " | Warmup: " << warmupFrames << " | Measure: " << measureFrames << "\n";
+    std::cout << "================================================================================\n";
+
+    // Match ExternalBenchmark camera & raymarch parameters identically!
+    CameraState cam{};
+    cam.yaw = 0.45f;
+    cam.pitch = 0.22f;
+    cam.distance = 1.65f;
+    RenderParams rp = m_renderParams;
+    rp.renderWidth = kDefaultRenderWidth;
+    rp.renderHeight = kDefaultRenderHeight;
+    rp.densityScale = 6.5f;
+    rp.backgroundColor[0] = 0.03f;
+    rp.backgroundColor[1] = 0.04f;
+    rp.backgroundColor[2] = 0.06f;
+
+    auto uploadRawToSource = [&]() {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0;
+        UINT64 rowSize = 0, totalBytes = 0;
+        m_ctx.GetDevice()->GetCopyableFootprints(&m_resources.SourceVolume().desc, 0, 1, 0, &fp, &numRows, &rowSize, &totalBytes);
+
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_UPLOAD };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = totalBytes;
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> uploadBuf;
+        ThrowIfFailed(m_ctx.GetDevice()->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuf)));
+
+        uint8_t* mapped = nullptr;
+        ThrowIfFailed(uploadBuf->Map(0, nullptr, reinterpret_cast<void**>(&mapped)));
+        const uint64_t tightRow = static_cast<uint64_t>(res) * 4ULL;
+        const uint64_t slicePitch = static_cast<uint64_t>(fp.Footprint.RowPitch) * numRows;
+        for (uint32_t z = 0; z < res; ++z) {
+            for (uint32_t y = 0; y < res; ++y) {
+                std::memcpy(mapped + fp.Offset + z * slicePitch + y * fp.Footprint.RowPitch,
+                            rawVol.data() + (static_cast<uint64_t>(z) * res + y) * tightRow, tightRow);
+            }
+        }
+        uploadBuf->Unmap(0, nullptr);
+
+        auto* cmd = m_ctx.BeginSingleTimeCommands();
+        m_resources.SourceVolume().Transition(cmd, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = m_resources.SourceVolume().resource.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = uploadBuf.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = fp;
+        cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        m_resources.SourceVolume().Transition(cmd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+        m_ctx.WaitForFenceValue(fv);
+    };
+
+    auto saveRenderF16 = [&](GpuResource& tex, const std::string& fname) {
+        const uint32_t rw = static_cast<uint32_t>(tex.desc.Width);
+        const uint32_t rh = tex.desc.Height;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0;
+        UINT64 rowSize = 0, totalBytes = 0;
+        m_ctx.GetDevice()->GetCopyableFootprints(&tex.desc, 0, 1, 0, &fp, &numRows, &rowSize, &totalBytes);
+
+        D3D12_HEAP_PROPERTIES hp{ D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = totalBytes; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> rb;
+        ThrowIfFailed(m_ctx.GetDevice()->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)));
+
+        auto* cmd = m_ctx.BeginSingleTimeCommands();
+        tex.Transition(cmd, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = tex.resource.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = rb.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = fp;
+        cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+        m_ctx.WaitForFenceValue(fv);
+
+        const uint8_t* mapped = nullptr;
+        D3D12_RANGE rr{ 0, static_cast<SIZE_T>(totalBytes) };
+        ThrowIfFailed(rb->Map(0, &rr, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped))));
+        std::ofstream ofs(opts.rawDumpDir + "/" + opts.rawDatasetName + "_" + fname, std::ios::binary);
+        for (uint32_t y = 0; y < rh; ++y) {
+            ofs.write(reinterpret_cast<const char*>(mapped + fp.Offset + static_cast<uint64_t>(y) * fp.Footprint.RowPitch),
+                      static_cast<std::streamsize>(rw) * 8);
+        }
+        D3D12_RANGE wr{ 0, 0 };
+        rb->Unmap(0, &wr);
+    };
+
+    struct RawCase {
+        CompressionMode mode;
+        EncoderVariant variant;
+        uint32_t threads;
+        float adaptiveRmse;
+        std::string tag;
+        bool dumpImg;
+    };
+
+    std::vector<RawCase> cases = {
+        { CompressionMode::M1_BC7_HW,           EncoderVariant::E0_Current,        0u,  0.008f, "M1_BC7_HW",        true  },
+        { CompressionMode::M8_ControlGrid_4_2,  EncoderVariant::E6_WaveOpt,        1u,  0.008f, "M8_CG42_E6",       true  },
+        { CompressionMode::M9_ControlGrid_8_4,  EncoderVariant::E6_WaveOpt,        64u, 0.008f, "M9_CG84_E6",       false },
+        { CompressionMode::M10_ControlGrid_8_3, EncoderVariant::E6_WaveOpt,        32u, 0.008f, "M10_CG83_E6",      false },
+        { CompressionMode::M11_ControlGrid_8_2, EncoderVariant::E6_WaveOpt,        1u,  0.008f, "M11_CG82_E6_1TPB", true  },
+        { CompressionMode::M11_ControlGrid_8_2, EncoderVariant::E6_WaveOpt,        32u, 0.008f, "M11_CG82_E6_32T",  false },
+        { CompressionMode::M12_AdaptiveVBC3D,   EncoderVariant::E7_AdaptiveShared, 32u, 0.008f, "M12_Adap008_E7",   true  },
+        { CompressionMode::M12_AdaptiveVBC3D,   EncoderVariant::E7_AdaptiveShared, 32u, 0.004f, "M12_Adap004_E7",   true  },
+    };
+
+    bool savedBaseline = false;
+    for (const auto& c : cases) {
+        ResourceConfig rcfg{};
+        rcfg.width = rcfg.height = rcfg.depth = res;
+        rcfg.renderWidth = rp.renderWidth;
+        rcfg.renderHeight = rp.renderHeight;
+        rcfg.mode = c.mode;
+        rcfg.decodeMethod = (c.mode == CompressionMode::M1_BC7_HW) ? DecodeMethod::Direct : DecodeMethod::Software;
+        rcfg.m10Packing = M10PackingMode::Tight35Byte;
+        rcfg.enableQualityEval = true;
+        rcfg.enableEncoderOptBuffers = true;
+
+        std::string err;
+        if (!m_resources.ApplyConfig(rcfg, err)) {
+            std::cerr << "Skip " << c.tag << ": " << err << "\n";
+            continue;
+        }
+        uploadRawToSource();
+
+        CodecParams cp{};
+        cp.mode = c.mode;
+        cp.decodeMethod = rcfg.decodeMethod;
+        cp.m10Packing = M10PackingMode::Tight35Byte;
+        cp.vbc3dAlphaWeight = 1.0f;
+        cp.adaptiveErrorThresholdRmse = c.adaptiveRmse;
+        cp.encoderOpt.variant = c.variant;
+        cp.encoderOpt.threadsPerGroup = c.threads;
+        cp.encoderOpt.selectiveRefine = true;
+
+        std::vector<double> encMs, decMs, renMs;
+        encMs.reserve(measureFrames); decMs.reserve(measureFrames); renMs.reserve(measureFrames);
+        m_profiler.ResetHistory();
+
+        for (uint32_t f = 0; f < warmupFrames + measureFrames; ++f) {
+            auto* cmd = m_ctx.BeginSingleTimeCommands();
+            const uint32_t slot = m_profiler.BeginFrame(cmd, f, c.mode, rcfg.decodeMethod);
+            m_compression.Execute(cmd, m_resources, cp, 0, &m_profiler);
+            SampleBinding compB = m_compression.GetCompressedSampleBinding(m_resources, cp);
+            m_renderer.RenderRaymarch(cmd, m_resources, compB, m_resources.CompressedImage(),
+                                      res, res, res, rp, cam, 0u, 0, &m_profiler, ProfileScope::CompressedRender);
+            m_profiler.EndFrame(cmd);
+            uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+            m_profiler.MarkSubmitted(slot, fv);
+            m_ctx.WaitForFenceValue(fv);
+            m_profiler.CollectCompleted(fv);
+            if (f >= warmupFrames) {
+                const auto& lf = m_profiler.GetLatestFrame();
+                encMs.push_back(lf.scopeMs[static_cast<size_t>(ProfileScope::Encode)].value_or(0.0));
+                decMs.push_back(lf.scopeMs[static_cast<size_t>(ProfileScope::Decode)].value_or(0.0));
+                renMs.push_back(lf.scopeMs[static_cast<size_t>(ProfileScope::CompressedRender)].value_or(0.0));
+            }
+        }
+
+        // Separate quality + render image capture pass
+        {
+            auto* cmd = m_ctx.BeginSingleTimeCommands();
+            m_compression.Execute(cmd, m_resources, cp, 0, nullptr);
+            SampleBinding baseB{ &m_resources.SourceVolume(), nullptr, VolumeSampleKind::Texture3D, 1.0f, 1.0f, 4, 32 };
+            SampleBinding compB = m_compression.GetCompressedSampleBinding(m_resources, cp);
+            m_renderer.RenderRaymarch(cmd, m_resources, baseB, m_resources.BaselineImage(),
+                                      res, res, res, rp, cam, 0u, 0, nullptr);
+            m_renderer.RenderRaymarch(cmd, m_resources, compB, m_resources.CompressedImage(),
+                                      res, res, res, rp, cam, 0u, 0, nullptr);
+            m_qualityEval.EvaluateVolume(cmd, m_resources, compB, 0, false, nullptr);
+            m_qualityEval.EvaluateImage(cmd, m_resources, 0, 10.0f, true);
+            uint64_t fv = m_ctx.EndAndSubmitCommands(cmd);
+            m_ctx.WaitForFenceValue(fv);
+        }
+        m_qualityEval.CollectResults(m_resources, 0, true, false);
+        const auto& qm = m_qualityEval.GetLatestMetrics();
+        if (c.mode == CompressionMode::M12_AdaptiveVBC3D) {
+            m_compression.GetAdaptiveCodec().CollectStats(m_resources, 0);
+        }
+
+        if (!savedBaseline) {
+            saveRenderF16(m_resources.BaselineImage(), "d3d12_orig.f16");
+            savedBaseline = true;
+        }
+        if (c.dumpImg) {
+            saveRenderF16(m_resources.CompressedImage(), c.tag + ".f16");
+        }
+
+        uint64_t compBytes = 0;
+        if (c.mode == CompressionMode::M12_AdaptiveVBC3D) {
+            const auto& ast = m_compression.GetAdaptiveCodec().GetLatestStats();
+            compBytes = ast.actualPayloadBytes + ast.metadataBytes;
+        } else {
+            const auto lm = MemoryTracker::CalculateLogicalMetrics(
+                res, res, res, c.mode, 0, rcfg.decodeMethod, M10PackingMode::Tight35Byte, nullptr);
+            compBytes = lm.totalCompressedRepBytes;
+        }
+
+        const auto encD = ComputeDist(encMs);
+        const auto decD = ComputeDist(decMs);
+        const auto renD = ComputeDist(renMs);
+        const double ratio = static_cast<double>(origBytes) / static_cast<double>(std::max<uint64_t>(compBytes, 1ULL));
+        const double redPct = (1.0 - static_cast<double>(compBytes) / static_cast<double>(origBytes)) * 100.0;
+        const double encGBs = (encD.mean > 0.0) ? ((static_cast<double>(origBytes) / 1e9) / (encD.mean * 1e-3)) : 0.0;
+
+        std::cout << std::fixed
+                  << "  " << std::left << std::setw(18) << c.tag
+                  << " | " << std::right << std::setw(6) << std::setprecision(3) << (compBytes / 1e6) << " MB"
+                  << " (" << std::setw(6) << std::setprecision(2) << ratio << ":1)"
+                  << " | Enc=" << std::setw(6) << std::setprecision(3) << encD.mean << "ms"
+                  << " (" << std::setw(6) << std::setprecision(1) << encGBs << " GB/s)"
+                  << " | Dec=" << std::setw(5) << std::setprecision(3) << decD.mean << "ms"
+                  << " | PSNR=" << std::setw(5) << std::setprecision(2) << qm.psnr
+                  << " | Den=" << std::setw(5) << qm.densityPsnr
+                  << " | NE=" << std::setw(5) << qm.nonEmptyPsnr
+                  << " | Img=" << std::setw(5) << qm.imagePsnr << "\n";
+
+        csv << opts.rawDatasetName << "," << c.tag << "," << EncoderVariantId(c.variant) << "," << res << ","
+            << compBytes << "," << std::fixed << std::setprecision(4) << ratio << "," << redPct << ","
+            << encD.mean << "," << encD.median << "," << encD.p95 << "," << decD.mean << "," << renD.mean << ","
+            << std::setprecision(2) << encGBs << "," << std::setprecision(4)
+            << qm.psnr << "," << qm.densityPsnr << "," << qm.nonEmptyPsnr << "," << qm.imagePsnr << ","
+            << std::setprecision(6) << qm.rmse << "\n";
+    }
+
+    csv.close();
+    std::cout << "Saved CSV: " << csvPath << "\n";
     return 0;
 }
 

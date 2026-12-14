@@ -104,6 +104,19 @@ int main(int argc, char** argv) {
                 skipZfp = true;
             } else if (std::strcmp(argv[i], "--skip-nanovdb") == 0) {
                 skipNvdb = true;
+            } else if (std::strcmp(argv[i], "--raw-volume") == 0 && i + 1 < argc) {
+                cfg.rawVolumePath = argv[++i];
+            } else if (std::strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+                cfg.datasetName = argv[++i];
+            } else if (std::strcmp(argv[i], "--dump-renders") == 0 && i + 1 < argc) {
+                cfg.dumpDir = argv[++i];
+                cfg.camYaw = 0.45f;
+                cfg.camPitch = 0.22f;
+                cfg.camDistance = 1.65f;
+                cfg.densityScale = 6.5f;
+                cfg.bgColor[0] = 0.03f;
+                cfg.bgColor[1] = 0.04f;
+                cfg.bgColor[2] = 0.06f;
             } else if (std::strcmp(argv[i], "--dump-twitter") == 0 && i + 1 < argc) {
                 cfg.dumpDir = argv[++i];
                 cfg.camYaw = 0.55f;
@@ -122,7 +135,9 @@ int main(int argc, char** argv) {
         cudaGetDeviceProperties(&prop, 0);
         int runtimeVer = 0;
         cudaRuntimeGetVersion(&runtimeVer);
-        const std::string patName = (cfg.pattern == 0) ? "Animated Smoke" : "Moving Spheres";
+        const std::string patName = !cfg.datasetName.empty()
+            ? cfg.datasetName
+            : ((cfg.pattern == 0) ? "Animated Smoke" : "Moving Spheres");
 
         std::cout << "=== External Volume Compression Benchmark ===\n";
         std::cout << "GPU: " << prop.name << " (SM " << prop.major << "." << prop.minor
@@ -137,7 +152,8 @@ int main(int argc, char** argv) {
             uint64_t imgFloats = static_cast<uint64_t>(cfg.renderWidth) * cfg.renderHeight * 4;
             std::vector<float> h_ref(imgFloats);
             cudaMemcpy(h_ref.data(), ref.d_refRender, imgFloats * sizeof(float), cudaMemcpyDeviceToHost);
-            std::ofstream ofs(cfg.dumpDir + "/cuda_orig_render.f32", std::ios::binary);
+            std::string prefix = cfg.datasetName.empty() ? "" : (cfg.datasetName + "_");
+            std::ofstream ofs(cfg.dumpDir + "/" + prefix + "cuda_orig_render.f32", std::ios::binary);
             ofs.write(reinterpret_cast<const char*>(h_ref.data()), h_ref.size() * sizeof(float));
         }
         std::cout << "Reference generated in " << std::fixed << std::setprecision(3) << ref.genMs
@@ -206,8 +222,10 @@ int main(int argc, char** argv) {
         }
 
         std::filesystem::create_directories(outDir);
-        std::string csvPath = outDir + "/external_comparison_" +
-            (cfg.pattern == 0 ? "smoke_" : "spheres_") + MakeTimestamp() + ".csv";
+        std::string fileTag = !cfg.datasetName.empty()
+            ? ("opendatas_" + cfg.datasetName)
+            : (cfg.pattern == 0 ? "smoke_" + MakeTimestamp() : "spheres_" + MakeTimestamp());
+        std::string csvPath = outDir + "/external_comparison_" + fileTag + ".csv";
         WriteCsv(csvPath, patName, allRows);
         std::cout << "\nSaved CSV: " << csvPath << "\n";
 

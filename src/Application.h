@@ -28,6 +28,9 @@ struct LaunchOptions {
     std::string captureShowcaseDir;
     bool benchmark2048 = false;
     bool benchmarkOpt = false;
+    std::string rawVolumePath;
+    std::string rawDatasetName;
+    std::string rawDumpDir;
 };
 
 class Application {
@@ -43,6 +46,7 @@ private:
     void ApplyCurrentResourceConfig();
     void RenderOneInteractiveFrame(float dt);
     int RunEncoderOptBenchmark(const LaunchOptions& opts);
+    int RunRawVolumeBenchmark(const LaunchOptions& opts);
 
     HWND m_hwnd = nullptr;
     bool m_running = false;

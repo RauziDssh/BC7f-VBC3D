@@ -2,6 +2,7 @@
 
 #include <astcenc.h>
 #include <cuda_runtime.h>
+#include <fstream>
 
 #include <chrono>
 #include <thread>
@@ -130,6 +131,15 @@ std::vector<BenchmarkRow> RunAstcBenchmarks(const BenchConfig& cfg, const Refere
         cudaMemcpy(d_decRgba8, h_decRgba8.data(), N * 4, cudaMemcpyHostToDevice);
         double renderMs = RenderRgba8VolumeTex3D(cfg, d_decRgba8, d_renderImg, cfg.warmupIters, cfg.measureIters);
         QualityStats qs = EvaluateRgba8Quality(ref, d_decRgba8, d_renderImg);
+
+        if (!cfg.dumpDir.empty() && tc.bx == 6 && std::string(tc.presetName) == "Fastest") {
+            uint64_t imgFloats = static_cast<uint64_t>(cfg.renderWidth) * cfg.renderHeight * 4;
+            std::vector<float> h_img(imgFloats);
+            cudaMemcpy(h_img.data(), d_renderImg, imgFloats * sizeof(float), cudaMemcpyDeviceToHost);
+            std::string prefix = cfg.datasetName.empty() ? "" : (cfg.datasetName + "_");
+            std::ofstream ofs(cfg.dumpDir + "/" + prefix + "astc_6x6x6_render.f32", std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(h_img.data()), h_img.size() * sizeof(float));
+        }
 
         std::ostringstream modeName;
         modeName << "ASTC3D_" << tc.bx << "x" << tc.by << "x" << tc.bz << "_" << tc.presetName;

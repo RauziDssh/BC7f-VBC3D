@@ -32,6 +32,10 @@ int main(int argc, char** argv) {
             opts.benchmark2048 = true;
         } else if (std::strcmp(argv[i], "--benchmark-opt") == 0) {
             opts.benchmarkOpt = true;
+        } else if (std::strcmp(argv[i], "--benchmark-raw") == 0 && i + 3 < argc) {
+            opts.rawVolumePath = argv[++i];
+            opts.rawDatasetName = argv[++i];
+            opts.rawDumpDir = argv[++i];
         }
     }
 

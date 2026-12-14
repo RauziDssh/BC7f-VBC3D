@@ -133,10 +133,12 @@ std::vector<BenchmarkRow> RunZfpBenchmarks(const BenchConfig& cfg, const Referen
         double renderMs = RenderRgba8VolumeTex3D(cfg, d_decRgba8, d_renderImg, cfg.warmupIters, cfg.measureIters);
         QualityStats qs = EvaluateFloatPlanesQuality(ref, d_decPlanes, d_renderImg);
 
-        if (!cfg.dumpDir.empty() && std::abs(actualPerCh * 4.0 - 1.0) < 0.05) {
+        if (!cfg.dumpDir.empty() && (std::abs(actualPerCh * 4.0 - 1.0) < 0.05 || std::abs(actualPerCh * 4.0 - 2.0) < 0.05)) {
             std::vector<float> h_img(imgFloats);
             ZFP_CUDA_CHECK(cudaMemcpy(h_img.data(), d_renderImg, imgFloats * sizeof(float), cudaMemcpyDeviceToHost));
-            std::ofstream ofs(cfg.dumpDir + "/zfp_1bpp_render.f32", std::ios::binary);
+            std::string prefix = cfg.datasetName.empty() ? "" : (cfg.datasetName + "_");
+            std::string tag = (std::abs(actualPerCh * 4.0 - 1.0) < 0.05) ? "zfp_1bpp_render.f32" : "zfp_2bpp_render.f32";
+            std::ofstream ofs(cfg.dumpDir + "/" + prefix + tag, std::ios::binary);
             ofs.write(reinterpret_cast<const char*>(h_img.data()), h_img.size() * sizeof(float));
         }
 

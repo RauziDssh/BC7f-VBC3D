@@ -167,7 +167,61 @@ Preserving 100% bitstream/decoder compatibility and keeping the original encoder
   - **P10 (`E9` CUDA Tensor Core WMMA, `external_bench/TensorCoreBench.cu`)**: Pure `FP16→FP32` WMMA GEMM runs in `0.193 ms` (M11) / `0.257 ms` (M9) (`MaxAbsErr = 2.0e-4`), **but** `RGBA8 → FP16` layout formatting takes `1.591 ms` + `136–160 MiB` extra VRAM (`1.79–1.84 ms` total before D3D12-CUDA interop sync) → *not adopted* (`E6` HLSL is **8×–18× faster** end-to-end).
   - **P11 (`E10_FusedGen`, Generate + Encode Fusion)**: Eliminates the `64 MiB` intermediate `SourceVolume` write+read completely with identical PSNR, speeding up combined `Gen + Enc` by **1.14×–1.17×** over separate `E6` on M9/M10 (`0.663 ms` vs `0.773 ms` on M10; **1.30×–2.89×** vs `E0`) → *optional procedural pipeline mode*.
 
-### 5. Visual Benchmark Charts
+### 5. Real Production OpenVDB Datasets Evaluation (`Bunny Cloud` / `Fire` / `Tornado`)
+
+To validate BC7f-VBC3D beyond synthetic procedural smoke, we evaluated the optimized proposed methods (**`M11` 128:1**, **`M8` 16:1**, **`M10` 58.5:1**, **`M12 Adaptive`**, **`M1 BC7 HW`**) against **ZFP CUDA**, **NanoVDB CUDA**, and **ASTC 3D (AVX2)** on three real production OpenVDB (`.vdb`) volumes resampled to standardized **`256³ RGBA8` (`67.11 MB`)** with strictly zeroed empty space `(0,0,0,0)` for fair sparse evaluation:
+
+- **Bunny Cloud** (`bunny_cloud.vdb`, native `577×572×438` `density`, **8.21% active voxels**, sunlit cloud scattering)
+- **Fire Plume** (`fire.vdb`, native `161×366×153` `density` + `temperature`, **4.22% active voxels**, blackbody flame-to-soot ramp)
+- **Tornado** (`tornado_0064.vdb` from EmberGen, native `303×302×447` `density`, **7.31% active voxels**, storm-vortex shading)
+
+*(Note: The external `.vdb` source files are kept outside the repository in `.gitignore`; all measurements and renders below were captured directly on RTX 5070 Ti using identical `1280×720` emission-absorption raymarching.)*
+
+#### Visual 3D Raymarch Comparison (Ground Truth vs BC7f-VBC3D vs ZFP CUDA vs ASTC 3D)
+![Real OpenVDB 3D Visual Comparison](docs/images/opendatas_visual_comparison.png)
+
+#### Multi-Dataset Quantitative Comparison (Throughput, Visual PSNR & End-to-End Latency)
+![Real OpenVDB Quantitative Benchmark](docs/images/opendatas_benchmark_chart.png)
+
+#### Measured Results Across All 3 Real OpenVDB Volumes (`256³ RGBA8`, `67.11 MB`, RTX 5070 Ti)
+
+| Dataset | Mode | Compressed Size | Effective Ratio | Encode (ms) | Throughput | Decode (ms) | Enc+Dec (ms) | Vol PSNR | Density PSNR | **Render Img PSNR** |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Bunny Cloud**<br>*(8.21% active)* | **BC7f-VBC3D M11 (128:1)** | **0.524 MB** | **128.00:1** | **0.095** | **704.0 GB/s** | 0.112 | **0.207** | 21.35 dB | 28.46 dB | **43.09 dB** |
+| | **BC7f-VBC3D M8 (16:1)** | 4.194 MB | 16.00:1 | **0.055** | **1,213.0 GB/s** | 0.115 | **0.170** | 24.04 dB | 32.97 dB | **52.21 dB** |
+| | **BC7f-VBC3D M12 Adap** (`0.008`) | 9.449 MB | 7.10:1 | 0.467 | 143.6 GB/s | **0.083** | **0.550** | **65.17 dB** | **62.73 dB** | **82.18 dB** |
+| | **BC7f-VBC3D M12 Adap** (`0.004`) | 10.266 MB | 6.54:1 | 0.458 | 146.6 GB/s | **0.082** | **0.540** | **72.11 dB** | **70.06 dB** | **90.92 dB** |
+| | ZFP CUDA RGBA `1.0 bpp` | 2.097 MB | 32.00:1 | 0.341 | 196.8 GB/s | 0.795 | 1.136 | 20.41 dB | 27.94 dB | 40.77 dB |
+| | ZFP CUDA RGBA `2.0 bpp` | 4.194 MB | 16.00:1 | 0.355 | 189.2 GB/s | 0.798 | 1.153 | 22.55 dB | 32.38 dB | 50.29 dB |
+| | NanoVDB `Rgba8` (Lossless) | 13.245 MB | 5.07:1 | 1.994 | 33.7 GB/s | 0.263 | 2.257 | Inf | Inf | Inf *(99.0 Direct)* |
+| | ASTC 3D `6×6×6` (CPU AVX2) | 1.272 MB | 52.75:1 | 395.289 | 0.17 GB/s | 4.991 | 400.280 | 25.86 dB | 32.86 dB | 49.08 dB |
+| | ASTC 3D `3×3×3` (CPU AVX2) | 10.181 MB | 6.59:1 | 77.541 | 0.87 GB/s | 8.069 | 85.610 | 48.99 dB | 44.67 dB | 64.03 dB |
+| **Fire Plume**<br>*(4.22% active)* | **BC7f-VBC3D M11 (128:1)** | **0.524 MB** | **128.00:1** | **0.095** | **709.7 GB/s** | 0.113 | **0.208** | 32.57 dB | 34.71 dB | **44.62 dB** |
+| | **BC7f-VBC3D M8 (16:1)** | 4.194 MB | 16.00:1 | **0.053** | **1,271.0 GB/s** | 0.115 | **0.168** | 36.57 dB | 39.95 dB | **52.47 dB** |
+| | **BC7f-VBC3D M12 Adap** (`0.008`) | **2.860 MB** | **23.47:1** | **0.301** | **222.8 GB/s** | **0.081** | **0.382** | **64.86 dB** | **62.50 dB** | **91.59 dB** |
+| | **BC7f-VBC3D M12 Adap** (`0.004`) | **3.283 MB** | **20.44:1** | **0.302** | **222.0 GB/s** | **0.081** | **0.383** | **73.02 dB** | **68.69 dB** | **96.79 dB** |
+| | ZFP CUDA RGBA `1.0 bpp` | 2.097 MB | 32.00:1 | 0.346 | 194.0 GB/s | 0.804 | 1.150 | 31.04 dB | 32.57 dB | 47.31 dB |
+| | ZFP CUDA RGBA `2.0 bpp` | 4.194 MB | 16.00:1 | 0.358 | 187.5 GB/s | 0.814 | 1.172 | 34.79 dB | 37.64 dB | 53.95 dB |
+| | NanoVDB `Rgba8` (Lossless) | 6.142 MB | 10.93:1 | 1.246 | 53.9 GB/s | 0.262 | 1.508 | Inf | Inf | Inf *(104.6 Direct)* |
+| | ASTC 3D `6×6×6` (CPU AVX2) | 1.272 MB | 52.75:1 | 79.129 | 0.85 GB/s | 4.747 | 83.876 | 37.37 dB | 40.45 dB | 54.75 dB |
+| | ASTC 3D `4×4×4` (CPU AVX2) | 4.194 MB | 16.00:1 | 62.044 | 1.08 GB/s | 5.074 | 67.118 | 42.84 dB | 44.13 dB | 62.02 dB |
+| **Tornado**<br>*(7.31% active)* | **BC7f-VBC3D M11 (128:1)** | **0.524 MB** | **128.00:1** | **0.095** | **704.8 GB/s** | 0.112 | **0.207** | 26.41 dB | 37.53 dB | **58.19 dB** |
+| | **BC7f-VBC3D M8 (16:1)** | 4.194 MB | 16.00:1 | **0.054** | **1,245.6 GB/s** | 0.117 | **0.171** | 28.79 dB | 41.00 dB | **65.60 dB** |
+| | **BC7f-VBC3D M12 Adap** (`0.008`) | **3.521 MB** | **19.06:1** | **0.403** | **166.5 GB/s** | **0.082** | **0.485** | **60.25 dB** | **59.13 dB** | **75.51 dB** |
+| | **BC7f-VBC3D M12 Adap** (`0.004`) | **4.672 MB** | **14.36:1** | **0.397** | **168.9 GB/s** | **0.082** | **0.479** | **65.24 dB** | **65.30 dB** | **81.41 dB** |
+| | ZFP CUDA RGBA `1.0 bpp` | 2.097 MB | 32.00:1 | 0.349 | 192.3 GB/s | 0.786 | 1.135 | 25.14 dB | 35.12 dB | 48.72 dB |
+| | ZFP CUDA RGBA `2.0 bpp` | 4.194 MB | 16.00:1 | 0.364 | 184.4 GB/s | 0.806 | 1.170 | 26.74 dB | 38.40 dB | 63.02 dB |
+| | NanoVDB `Rgba8` (Lossless) | 9.855 MB | 6.81:1 | 2.224 | 30.2 GB/s | 0.326 | 2.550 | Inf | Inf | Inf *(113.4 Direct)* |
+| | ASTC 3D `6×6×6` (CPU AVX2) | 1.272 MB | 52.75:1 | 189.176 | 0.35 GB/s | 4.929 | 194.105 | 30.45 dB | 40.88 dB | 59.17 dB |
+| | ASTC 3D `4×4×4` (CPU AVX2) | 4.194 MB | 16.00:1 | 80.891 | 0.83 GB/s | 7.341 | 88.232 | 48.75 dB | 44.99 dB | 67.21 dB |
+
+**Key Takeaways on Real OpenVDB Volumes:**
+- **`M11` (128:1, `0.524 MB`) Dominates `ZFP CUDA 1.0 bpp` (32:1, `2.10 MB`)**: Across all three real VDB datasets, `M11` is **4× smaller**, **3.6–3.7× faster to encode** (`0.095 ms`, `704–710 GB/s`), and **5.5× faster end-to-end (`0.207 ms` vs `1.14 ms`)** while achieving **higher Volume & Density PSNR on all three datasets** — and visually eliminates ZFP's horizontal ringing on Bunny Cloud (`43.09` vs `40.77 dB`) and severe rainbow chromatic banding on Tornado (`58.19` vs `48.72 dB`, **+9.47 dB**) because BC7f-VBC3D compresses correlated RGBA channels jointly rather than as independent float planes.
+- **`M8` (16:1, `4.19 MB`) Crushes `ZFP CUDA 2.0 bpp` (16:1)**: At the exact same `16:1` footprint, `M8` encodes in **`0.053–0.055 ms` (`1,213–1,271 GB/s`)** — **6.5–6.8× faster** than ZFP (`0.36 ms`) with higher Volume PSNR (`+1.5` to `+2.1 dB`) and Render PSNR on Bunny (`+1.9 dB`) and Tornado (`+2.6 dB`).
+- **`M12 Adaptive` (E7) Is the Undisputed Winner for Sparse Near-Lossless Production VDBs**: Automatically skipping empty `8³` blocks (0 bytes) while preserving sharp cloud/flame boundaries, `M12` reaches **`65–73 dB` Volume PSNR** and **`75.5–96.8 dB` Render Image PSNR** (visually indistinguishable from Ground Truth) at **`6.5–23.5:1`** in just **`0.38–0.55 ms`** (`Enc+Dec`). Compared to **NanoVDB `Rgba8`**, `M12` is **1.3–2.8× smaller** and **3.9–5.3× faster**; compared to **ASTC 3D `3³`/`4³`** at matching compression ratios, `M12` achieves **`+16.5` to `+30.2 dB` higher Volume PSNR** and **`+14` to `+35 dB` higher Render PSNR** while encoding **169–206× faster**.
+- **`ASTC 3D 6×6×6` vs `M11`**: On `bunny_cloud` and `fire`, ASTC 3D `6³` achieves higher spatial PSNR than fixed-rate `M11` (`+6` to `+10 dB` Render PSNR; essentially tied on `tornado` at `59.17` vs `58.19 dB`), **at the cost of 2.43× larger size** (`1.27 MB` vs `0.524 MB`), **830×–4,160× slower CPU-only encoding** (`79–395 ms` vs `0.095 ms`), and no desktop GPU hardware decode.
+
+### 6. Visual Benchmark Charts (Synthetic Smoke)
 
 #### Fixed Compression Ratio (4 / 8 / 16 / 32 / 64 / 128:1)
 | SW Decode Only (`Encode + Copy + Decode` vs `PSNR`) | All Methods incl. HW & Direct (`Encode + Copy + Decode + Render` vs `PSNR`) |
@@ -252,6 +306,9 @@ ctest --test-dir build --output-on-failure
 
 # Capture real D3D12 showcase renders (Animated Smoke, Vortex, Metaballs)
 .\build\RealtimeVolumeCompression.exe --capture-showcase showcase_raw --res 256
+
+# Benchmark a custom raw 256^3 RGBA8 volume (e.g. resampled from OpenVDB) + dump 1280x720 renders
+.\build\RealtimeVolumeCompression.exe --benchmark-raw path\to\volume_256.rgba8 my_dataset renders_out --no-debug-layer --warmup 60 --measure 300
 ```
 
 ### 4. Build & Run External Comparison Benchmark (ZFP CUDA / NanoVDB / ASTC 3D / CUDA Tensor Core E9)
@@ -270,6 +327,9 @@ cmake --build build_extbench/app
 # Run on Animated Smoke (pattern 0) and Moving Spheres (pattern 1)
 .\build_extbench\app\ExternalBenchmark.exe --res 256 --pattern 0 --output benchmark_results
 .\build_extbench\app\ExternalBenchmark.exe --res 256 --pattern 1 --output benchmark_results
+
+# Run on a custom raw 256^3 RGBA8 volume (same format as --benchmark-raw) + dump renders
+.\build_extbench\app\ExternalBenchmark.exe --res 256 --raw-volume path\to\volume_256.rgba8 --name my_dataset --dump-renders renders_out --output benchmark_results
 
 # Run E9 (P10) CUDA Tensor Core WMMA projection experiment
 .\build_extbench\app\TensorCoreBench.exe

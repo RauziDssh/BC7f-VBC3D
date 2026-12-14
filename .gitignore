@@ -28,3 +28,6 @@ external/zfp/
 RealtimeVolumeCompression_Spec.md
 追加指示.md
 BC7f-VBC3D_Encoder_Optimization.md
+
+# Local real OpenVDB datasets (not tracked in git)
+opendatas/

@@ -1,6 +1,7 @@
 #include "CommonBench.h"
 
 #include <cuda_runtime.h>
+#include <fstream>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -294,6 +295,16 @@ __global__ void RaymarchTex3DKernel(
     outImage[pixIdx + 3] = 1.0f;
 }
 
+__global__ void UnpackRgba8ToPlanesKernel(const uint8_t* rgba8, float* planes4, uint64_t N) {
+    uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const float inv255 = 1.0f / 255.0f;
+    planes4[0 * N + i] = static_cast<float>(rgba8[i * 4 + 0]) * inv255;
+    planes4[1 * N + i] = static_cast<float>(rgba8[i * 4 + 1]) * inv255;
+    planes4[2 * N + i] = static_cast<float>(rgba8[i * 4 + 2]) * inv255;
+    planes4[3 * N + i] = static_cast<float>(rgba8[i * 4 + 3]) * inv255;
+}
+
 __global__ void PackPlanesToRgba8Kernel(const float* planes4, uint8_t* rgba8, uint64_t N) {
     uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= N) return;
@@ -483,34 +494,48 @@ void InitReferenceData(const BenchConfig& cfg, ReferenceData& ref) {
     CUDA_CHECK(cudaMalloc(&ref.d_rgbaF32, N * 4 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&ref.d_refRender, imgFloats * sizeof(float)));
 
-    dim3 blk(8, 8, 4);
-    dim3 grd((ref.W + 7) / 8, (ref.H + 7) / 8, (ref.D + 3) / 4);
+    if (!cfg.rawVolumePath.empty()) {
+        std::ifstream ifs(cfg.rawVolumePath, std::ios::binary);
+        if (!ifs) throw std::runtime_error("Failed to open raw volume: " + cfg.rawVolumePath);
+        ref.h_rgba8.resize(N * 4);
+        ifs.read(reinterpret_cast<char*>(ref.h_rgba8.data()), static_cast<std::streamsize>(N * 4));
+        if (static_cast<uint64_t>(ifs.gcount()) != N * 4) {
+            throw std::runtime_error("Short read on raw volume: " + cfg.rawVolumePath);
+        }
+        CUDA_CHECK(cudaMemcpy(ref.d_rgba8, ref.h_rgba8.data(), N * 4, cudaMemcpyHostToDevice));
+        UnpackRgba8ToPlanesKernel<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(ref.d_rgba8, ref.d_rgbaF32, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        ref.genMs = 0.0;
+    } else {
+        dim3 blk(8, 8, 4);
+        dim3 grd((ref.W + 7) / 8, (ref.H + 7) / 8, (ref.D + 3) / 4);
 
-    // Warmup + time volume generation
-    for (uint32_t i = 0; i < cfg.warmupIters; ++i) {
-        GenerateVolumeKernel<<<grd, blk>>>(ref.d_rgba8, ref.d_rgbaF32, ref.W, ref.H, ref.D,
-            cfg.pattern, cfg.time * cfg.speed, cfg.density, cfg.noiseScale, cfg.octaves, cfg.seed);
+        // Warmup + time volume generation
+        for (uint32_t i = 0; i < cfg.warmupIters; ++i) {
+            GenerateVolumeKernel<<<grd, blk>>>(ref.d_rgba8, ref.d_rgbaF32, ref.W, ref.H, ref.D,
+                cfg.pattern, cfg.time * cfg.speed, cfg.density, cfg.noiseScale, cfg.octaves, cfg.seed);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        cudaEvent_t evStart, evStop;
+        CUDA_CHECK(cudaEventCreate(&evStart));
+        CUDA_CHECK(cudaEventCreate(&evStop));
+        CUDA_CHECK(cudaEventRecord(evStart));
+        for (uint32_t i = 0; i < cfg.measureIters; ++i) {
+            GenerateVolumeKernel<<<grd, blk>>>(ref.d_rgba8, ref.d_rgbaF32, ref.W, ref.H, ref.D,
+                cfg.pattern, cfg.time * cfg.speed, cfg.density, cfg.noiseScale, cfg.octaves, cfg.seed);
+        }
+        CUDA_CHECK(cudaEventRecord(evStop));
+        CUDA_CHECK(cudaEventSynchronize(evStop));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
+        ref.genMs = ms / static_cast<double>(cfg.measureIters);
+        CUDA_CHECK(cudaEventDestroy(evStart));
+        CUDA_CHECK(cudaEventDestroy(evStop));
+
+        ref.h_rgba8.resize(N * 4);
+        CUDA_CHECK(cudaMemcpy(ref.h_rgba8.data(), ref.d_rgba8, N * 4, cudaMemcpyDeviceToHost));
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    cudaEvent_t evStart, evStop;
-    CUDA_CHECK(cudaEventCreate(&evStart));
-    CUDA_CHECK(cudaEventCreate(&evStop));
-    CUDA_CHECK(cudaEventRecord(evStart));
-    for (uint32_t i = 0; i < cfg.measureIters; ++i) {
-        GenerateVolumeKernel<<<grd, blk>>>(ref.d_rgba8, ref.d_rgbaF32, ref.W, ref.H, ref.D,
-            cfg.pattern, cfg.time * cfg.speed, cfg.density, cfg.noiseScale, cfg.octaves, cfg.seed);
-    }
-    CUDA_CHECK(cudaEventRecord(evStop));
-    CUDA_CHECK(cudaEventSynchronize(evStop));
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
-    ref.genMs = ms / static_cast<double>(cfg.measureIters);
-    CUDA_CHECK(cudaEventDestroy(evStart));
-    CUDA_CHECK(cudaEventDestroy(evStop));
-
-    ref.h_rgba8.resize(N * 4);
-    CUDA_CHECK(cudaMemcpy(ref.h_rgba8.data(), ref.d_rgba8, N * 4, cudaMemcpyDeviceToHost));
 
     uint64_t active = 0;
     for (uint64_t i = 0; i < N; ++i) {

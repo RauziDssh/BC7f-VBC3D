@@ -37,6 +37,8 @@ struct BenchConfig {
     uint32_t warmupIters = 10;
     uint32_t measureIters = 30;
     std::string dumpDir;
+    std::string rawVolumePath;
+    std::string datasetName;
 };
 
 struct QualityStats {
